@@ -36,10 +36,13 @@ static __fi const T* iopVirtMemR( u32 mem )
 	return (psxMemRLUT[mem >> 16] == 0) ? NULL : (const T*)(psxMemRLUT[mem >> 16] + (mem & 0xffff));
 }
 
+// ps2_chip: the IOP is not emulated here; its RAM is the host's (ps2_emu's, reached through the PS2 bridge)
+extern u8* g_ps2chip_iop_ram;
+
 // Obtains a pointer to the IOP's physical mapping (bypasses the TLB)
 static __fi u8* iopPhysMem( u32 addr )
 {
-	return &iopMem->Main[addr & (Ps2MemSize::ExposedIopRam - 1)];
+	return &g_ps2chip_iop_ram[addr & (Ps2MemSize::ExposedIopRam - 1)];
 }
 
 #define psxSs8(mem)		iopMem->Sif[(mem) & 0x00ff]

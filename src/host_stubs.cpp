@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: GPL-3.0+
+//
+// What PCSX2's EE+GS code expects of the rest of PCSX2 (its frontend, its IOP-side devices, its threads), answered
+// for ps2_chip: the IOP and its devices are ps2_emu's, the host is RPCS3.
+
+#include "Common.h"
+#include "Config.h"
+#include "Host.h"
+#include "VMManager.h"
+#include "MTGS.h"
+#include "GS.h"
+#include "Gif_Unit.h"
+#include "Vif.h"
+#include "Vif_Dynarec.h"
+#include "CDVD/CDVD.h"
+#include "SIO/Sio.h"
+#include "SIO/Pad/Pad.h"
+#include "SIO/Memcard/MemoryCardFile.h"
+#include "USB/USB.h"
+#include "SPU2/spu2.h"
+#include "DEV9/DEV9.h"
+#include "ps2/pgif.h"
+#include "ps2/BiosTools.h"
+#include "Host/AudioStream.h"
+#include "SaveState.h"
+#include "common/CrashHandler.h"
+#include "DebugTools/BiosDebugData.h"
+
+#include "ps2_chip_internal.h"
+
+#include "cpuinfo.h"
+
+#include <cstdarg>
+#include <cstdio>
+
+// -----------------------------------------------------------------------------------------------------------------
+// VMManager: the virtual machine is the host's
+
+namespace VMManager
+{
+	void SetPaused(bool) {}
+
+	namespace Internal
+	{
+		bool HasBootedELF() { return true; }
+		bool IsFastBootInProgress() { return false; }
+		bool IsExecutionInterrupted() { return ps2chip_stop_requested(); }
+		u32 GetCurrentELFEntryPoint() { return 0; }
+		std::string GetCurrentRegion() { return {}; }
+		const std::string& GetELFOverride()
+		{
+			static const std::string none;
+			return none;
+		}
+		void DisableFastBoot() {}
+		void ELFLoadingOnCPUThread(std::string) {}
+		void EntryPointCompilingOnCPUThread() {}
+		void FrameRateChanged() {}
+		void PollInputOnCPUThread() {}
+		void Throttle(bool) {}
+		void VSyncOnCPUThread() { ps2chip_vsync(); }
+	}
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// Host
+
+namespace Host
+{
+	const char* TranslateToCString(const std::string_view, const std::string_view msg)
+	{
+		static thread_local std::string s;
+		s.assign(msg);
+		return s.c_str();
+	}
+
+	void ReportErrorAsync(const std::string_view title, const std::string_view message)
+	{
+		const std::string text = std::string(title) + ": " + std::string(message);
+		ps2chip_log(3, text.c_str());
+	}
+}
+
+void CrashHandler::WriteDumpForCaller() {}
+
+// -----------------------------------------------------------------------------------------------------------------
+// The BIOS (BiosTools.cpp): ps2_emu provides it, nothing is read from files here (CopyBIOSToMemory is in
+// ps2_chip.cpp)
+
+u32 BiosVersion;
+u32 BiosChecksum;
+u32 BiosRegion;
+ConfigParam configParams1;
+Config2Param configParams2;
+bool ParamsRead;
+bool NoOSD;
+bool AllowParams1;
+bool AllowParams2;
+BiosDebugInformation CurrentBiosInformation;
+
+void ReadOSDConfigParames()
+{
+	ParamsRead = true;
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// The GS. MTGS is PCSX2's GS thread; here the GS is called directly on the EE thread.
+
+namespace MTGS
+{
+	void WaitGS(bool, bool, bool) {}
+	void ResetGS(bool) {}
+	void PostVsyncStart(bool) {}
+	void InitAndReadFIFO(u8* mem, u32 qwc) { std::memset(mem, 0, qwc * 16); }
+	void SetSoftwareRendering(bool, GSInterlaceMode, bool) {}
+}
+
+static u64 s_gs_packets = 0;
+
+void Gif_AddGSPacketMTVU(GS_Packet&, GIF_PATH) {}
+
+void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
+{
+	// PROOF OF CONCEPT, first step: the GS is not connected yet; the packets are counted
+	s_gs_packets++;
+	(void)gsPack;
+	(void)path;
+}
+
+void Gif_AddBlankGSPacket(u32, GIF_PATH) {}
+void Gif_MTGS_Wait(bool) {}
+
+// -----------------------------------------------------------------------------------------------------------------
+// The VIF and VU dynarecs and fastmem are not built (interpreters only)
+
+void dVifReset(int) {}
+template <int idx> void dVifUnpack(const u8*, bool) {}
+template void dVifUnpack<0>(const u8*, bool);
+template void dVifUnpack<1>(const u8*, bool);
+
+void vtlb_DynBackpatchLoadStore(uptr, u32, u32, u32, u32, u32, u8, u8, u8, bool, bool, bool) {}
+
+// -----------------------------------------------------------------------------------------------------------------
+// IOP-side devices: ps2_emu's
+
+cdvdStruct cdvd;
+
+void cdvdGetDiscInfo(std::string* out_serial, std::string* out_elf_path, std::string* out_version, std::string* out_region, u32* out_crc,
+	CDVDDiscType* out_disc_type)
+{
+	if (out_serial) out_serial->clear();
+	if (out_elf_path) out_elf_path->clear();
+	if (out_version) out_version->clear();
+	if (out_region) out_region->clear();
+	if (out_crc) *out_crc = 0;
+	if (out_disc_type) *out_disc_type = CDVDDiscType::Other;
+}
+
+void setPs1CDVDSpeed(int) {}
+
+namespace AutoEject
+{
+	void CountDownTicks() {}
+}
+
+namespace MemcardBusy
+{
+	void Decrement() {}
+}
+
+uint FileMcd_GetMtapPort(uint slot) { return slot & 1; }
+uint FileMcd_GetMtapSlot(uint slot) { return slot >> 1; }
+bool FileMcd_IsMultitapSlot(uint) { return false; }
+std::string FileMcd_GetDefaultName(uint) { return {}; }
+
+void USBreset() {}
+
+namespace USB
+{
+	s32 DeviceTypeNameToIndex(const std::string_view) { return 0; }
+	const char* DeviceTypeIndexToName(s32) { return "None"; }
+	std::string GetConfigSection(int port) { return "USB" + std::to_string(port + 1); }
+}
+
+namespace Pad
+{
+	Pad::ControllerType GetDefaultPadType(u32) { return Pad::ControllerType::NotConnected; }
+	const ControllerInfo* GetControllerInfo(Pad::ControllerType) { return nullptr; }
+	const ControllerInfo* GetControllerInfoByName(const std::string_view) { return nullptr; }
+	std::string GetConfigSection(u32 pad_index) { return "Pad" + std::to_string(pad_index + 1); }
+}
+
+namespace SPU2
+{
+	void Reset(bool) {}
+}
+
+void SPU2write(u32, u16) {}
+u16 SPU2read(u32) { return 0; }
+
+u8 DEV9read8(u32) { return 0; }
+u16 DEV9read16(u32) { return 0; }
+u32 DEV9read32(u32) { return 0; }
+void DEV9write8(u32, u8) {}
+void DEV9write16(u32, u16) {}
+void DEV9write32(u32, u32) {}
+
+// The PS1 GPU interface (PS1 mode only)
+void pgifInit() {}
+void PGIFw(int, u32) {}
+u32 PGIFr(int) { return 0; }
+void PGIFwQword(u32, void* p) {}
+void PGIFrQword(u32, void* p) { std::memset(p, 0, 16); }
+
+// -----------------------------------------------------------------------------------------------------------------
+// Configuration pieces PCSX2's settings code references
+
+std::optional<AudioBackend> AudioStream::ParseBackendName(const char*) { return std::nullopt; }
+const char* AudioStream::GetBackendName(AudioBackend) { return "Null"; }
+void AudioStreamParameters::LoadSave(SettingsWrapper&, const char*) {}
+
+bool SaveStateBase::FreezeTag(const char*) { return true; }
+
+// -----------------------------------------------------------------------------------------------------------------
+// cpuinfo (PCSX2 uses it for the software renderer's thread placement)
+
+extern "C"
+{
+	uint32_t cpuinfo_get_processors_count(void) { return 1; }
+	uint32_t cpuinfo_get_clusters_count(void) { return 0; }
+	const struct cpuinfo_cluster* cpuinfo_get_clusters(void) { return nullptr; }
+	const struct cpuinfo_package* cpuinfo_get_package(uint32_t) { return nullptr; }
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// The debugger's views of the IOP and of the BIOS's threads: there is no IOP here
+
+#include "DebugTools/MipsStackWalk.h"
+#include "IopMem.h"
+
+bool iopMemSafeReadBytes(u32, void* dst, u32 size) { std::memset(dst, 0, size); return false; }
+bool iopMemSafeWriteBytes(u32, const void*, u32) { return false; }
+int iopMemSafeCmpBytes(u32, const void*, u32) { return -1; }
+int psxIsMemcheckNeeded(u32) { return 0; }
+
+std::vector<std::unique_ptr<BiosThread>> getEEThreads() { return {}; }
+std::vector<std::unique_ptr<BiosThread>> getIOPThreads() { return {}; }
+std::vector<IopMod> getIOPModules() { return {}; }
+
+namespace MipsStackWalk
+{
+	std::vector<StackFrame> Walk(DebugInterface*, u32, u32, u32, u32) { return {}; }
+}
+
+namespace VMManager
+{
+	bool HasValidVM() { return true; }
+	VMState GetState() { return VMState::Running; }
+}
+
+// The debugger's symbol importer is not built; only its object is
+#include "DebugTools/SymbolImporter.h"
+
+SymbolImporter::SymbolImporter(SymbolGuardian& guardian)
+	: m_guardian(guardian)
+{
+}
+
+SymbolImporter R5900SymbolImporter(R5900SymbolGuardian);

@@ -1,0 +1,112 @@
+# Sources compiled into ps2_chip.dll, one path per line, relative to this folder.
+# Lines starting with # are comments.
+
+# --- the glue: the C interface RPCS3 uses, and what the core asks of its host
+src/ps2_chip.cpp
+src/host_stubs.cpp
+
+# --- PCSX2 common
+common/Assertions.cpp
+common/AlignedMalloc.cpp
+common/Console.cpp
+common/Error.cpp
+common/HostSys.cpp
+common/Perf.cpp
+common/SmallString.cpp
+common/StringUtil.cpp
+common/Timer.cpp
+common/Semaphore.cpp
+common/Windows/WinHostSys.cpp
+common/Windows/WinMisc.cpp
+common/Windows/WinThreads.cpp
+
+# --- PCSX2 EE: R5900, COP0/1/2, memory, hardware registers, DMAC, timers
+pcsx2/R5900.cpp
+pcsx2/Interpreter.cpp
+pcsx2/R5900OpcodeImpl.cpp
+pcsx2/R5900OpcodeTables.cpp
+pcsx2/COP0.cpp
+pcsx2/COP2.cpp
+pcsx2/FPU.cpp
+pcsx2/MMI.cpp
+pcsx2/Cache.cpp
+pcsx2/Memory.cpp
+pcsx2/vtlb.cpp
+pcsx2/Hw.cpp
+pcsx2/HwRead.cpp
+pcsx2/HwWrite.cpp
+pcsx2/Dmac.cpp
+pcsx2/Counters.cpp
+pcsx2/SPR.cpp
+pcsx2/FiFo.cpp
+
+# --- PCSX2 EE: VIF, VU0/VU1 (interpreters), GIF
+pcsx2/Vif.cpp
+pcsx2/Vif0_Dma.cpp
+pcsx2/Vif1_Dma.cpp
+pcsx2/Vif1_MFIFO.cpp
+pcsx2/Vif_Codes.cpp
+pcsx2/Vif_Transfer.cpp
+pcsx2/Vif_Unpack.cpp
+pcsx2/VU0.cpp
+pcsx2/VU0micro.cpp
+pcsx2/VU0microInterp.cpp
+pcsx2/VU1micro.cpp
+pcsx2/VU1microInterp.cpp
+pcsx2/VUflags.cpp
+pcsx2/VUmicro.cpp
+pcsx2/VUmicroMem.cpp
+pcsx2/VUops.cpp
+pcsx2/Gif.cpp
+pcsx2/Gif_Unit.cpp
+pcsx2/Gif_Logger.cpp
+pcsx2/GS.cpp
+
+# --- PCSX2 EE: SIF (the EE side; the IOP side is the PS2 bridge's)
+pcsx2/Sif.cpp
+pcsx2/Sif0.cpp
+pcsx2/Sif1.cpp
+pcsx2/sif2.cpp
+
+# --- PCSX2 EE: IPU
+pcsx2/IPU/IPU.cpp
+pcsx2/IPU/IPU_Fifo.cpp
+pcsx2/IPU/IPU_MultiISA.cpp
+pcsx2/IPU/IPUdither.cpp
+pcsx2/IPU/IPUdma.cpp
+pcsx2/IPU/yuv2rgb.cpp
+
+# --- configuration defaults
+pcsx2/Pcsx2Config.cpp
+
+# --- debugger pieces the opcode tables and memory code reference
+pcsx2/DebugTools/DisR5900asm.cpp
+common/FastJmp.asm
+common/FileSystem.cpp
+common/SettingsWrapper.cpp
+common/MemorySettingsInterface.cpp
+pcsx2/ShiftJisToUnicode.cpp
+pcsx2/DebugTools/Breakpoints.cpp
+src/iop_glue.cpp
+pcsx2/MTVU.cpp
+pcsx2/SourceLog.cpp
+pcsx2/DebugTools/DebugInterface.cpp
+pcsx2/DebugTools/ExpressionParser.cpp
+
+# --- the debugger's symbol database (PCSX2's DebugInterface references it)
+pcsx2/DebugTools/SymbolGuardian.cpp
+3rdparty/ccc/src/ccc/ast.cpp
+3rdparty/ccc/src/ccc/elf.cpp
+3rdparty/ccc/src/ccc/elf_symtab.cpp
+3rdparty/ccc/src/ccc/importer_flags.cpp
+3rdparty/ccc/src/ccc/mdebug_analysis.cpp
+3rdparty/ccc/src/ccc/mdebug_importer.cpp
+3rdparty/ccc/src/ccc/mdebug_section.cpp
+3rdparty/ccc/src/ccc/mdebug_symbols.cpp
+3rdparty/ccc/src/ccc/sndll.cpp
+3rdparty/ccc/src/ccc/stabs.cpp
+3rdparty/ccc/src/ccc/stabs_to_ast.cpp
+3rdparty/ccc/src/ccc/symbol_database.cpp
+3rdparty/ccc/src/ccc/symbol_file.cpp
+3rdparty/ccc/src/ccc/symbol_table.cpp
+3rdparty/ccc/src/ccc/util.cpp
