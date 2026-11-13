@@ -109,22 +109,32 @@ void ReadOSDConfigParames()
 namespace MTGS
 {
 	void WaitGS(bool, bool, bool) {}
-	void ResetGS(bool) {}
-	void PostVsyncStart(bool) {}
-	void InitAndReadFIFO(u8* mem, u32 qwc) { std::memset(mem, 0, qwc * 16); }
+
+	void ResetGS(bool hardware_reset)
+	{
+		GSreset(hardware_reset);
+	}
+
+	// The GS reads the registers where the EE writes them (g_RealGSMem); CSR's FIELD bit picks the field
+	void PostVsyncStart(bool registers_written)
+	{
+		GSvsync((GSCSRr & 0x2000) ? 0 : 1, registers_written);
+	}
+
+	void InitAndReadFIFO(u8* mem, u32 qwc)
+	{
+		GSInitAndReadFIFO(mem, qwc);
+	}
+
 	void SetSoftwareRendering(bool, GSInterlaceMode, bool) {}
 }
 
-static u64 s_gs_packets = 0;
-
 void Gif_AddGSPacketMTVU(GS_Packet&, GIF_PATH) {}
 
+// A complete GIF packet goes to the GS at once (MTGS would queue it for its thread)
 void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
 {
-	// PROOF OF CONCEPT, first step: the GS is not connected yet; the packets are counted
-	s_gs_packets++;
-	(void)gsPack;
-	(void)path;
+	GSgifTransfer((u8*)&gifUnit.gifPath[path].buffer[gsPack.offset], gsPack.size / 16);
 }
 
 void Gif_AddBlankGSPacket(u32, GIF_PATH) {}
@@ -267,3 +277,13 @@ SymbolImporter::SymbolImporter(SymbolGuardian& guardian)
 }
 
 SymbolImporter R5900SymbolImporter(R5900SymbolGuardian);
+
+extern "C"
+{
+	struct cpuinfo_x86_isa cpuinfo_isa = {};
+	bool cpuinfo_initialize(void) { return false; }
+	const struct cpuinfo_core* cpuinfo_get_core(uint32_t) { return nullptr; }
+	const struct cpuinfo_uarch_info* cpuinfo_get_uarch(uint32_t) { return nullptr; }
+	uint32_t cpuinfo_get_cores_count(void) { return 0; }
+	uint32_t cpuinfo_get_uarchs_count(void) { return 0; }
+}

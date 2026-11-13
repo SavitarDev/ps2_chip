@@ -35,7 +35,7 @@ $includes = @(
 	"/I$root", "/I$root\pcsx2", "/I$root\include", "/I$root\src\shim",
 	"/I$root\3rdparty\fmt\include", "/I$root\3rdparty\xbyak", "/I$root\3rdparty\fast_float\include",
 	"/I$root\3rdparty\include", "/I$root\3rdparty\zydis\include", "/I$root\3rdparty\zydis\dependencies\zycore\include",
-	"/I$root\3rdparty\cpuinfo\include", "/I$root\3rdparty\ccc\src", "/I$root\3rdparty\imgui\include"
+	"/I$root\3rdparty\cpuinfo\include", "/I$root\3rdparty\ccc\src", "/I$root\3rdparty\imgui\include", "/I$root\3rdparty\winwil\include"
 )
 
 $flags = @('/nologo', '/c', '/std:c++20', '/permissive-', '/Zc:__cplusplus', '/Zc:preprocessor', '/EHsc', '/O2', '/Oi',
@@ -126,6 +126,7 @@ if ($code -ne 0)
 
 Remove-Item (Join-Path $out 'unresolved.txt') -ErrorAction SilentlyContinue
 "LINK OK: $out\ps2_chip.dll"
+
 
 
 

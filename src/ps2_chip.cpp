@@ -11,6 +11,9 @@
 #include "Hw.h"
 #include "Config.h"
 #include "IopMem.h"
+#include "IopHw.h"
+#include "Sif.h"
+#include "GS.h"
 
 #include "ps2_chip.h"
 #include "ps2_chip_internal.h"
@@ -59,8 +62,15 @@ void ps2chip_vsync()
 
 	if (s_chip->frames % 60 == 0)
 	{
-		char text[128];
-		std::snprintf(text, sizeof(text), "ps2_chip: %llu frames, EE pc 0x%08x", static_cast<unsigned long long>(s_chip->frames), cpuRegs.pc);
+		// The SIF from both sides: the SBUS registers, EE DMA channels 5 (SIF0) and 6 (SIF1), IOP channels 9 and 10
+		char text[512];
+		std::snprintf(text, sizeof(text),
+			"ps2_chip: %llu frames, EE pc 0x%08x | SIF MSCOM %08x SMCOM %08x MSFLG %08x SMFLG %08x CTRL %08x | EE ch5 CHCR %08x QWC %x ch6 CHCR %08x QWC %x D_STAT %08x INTC %08x/%08x | IOP ch9 CHCR %08x BCR %08x ch10 CHCR %08x DICR2 %08x | sif0 ee %d iop %d sif1 ee %d iop %d",
+			static_cast<unsigned long long>(s_chip->frames), cpuRegs.pc,
+			psHu32(SBUS_F200), psHu32(SBUS_F210), psHu32(SBUS_F220), psHu32(SBUS_F230), psHu32(SBUS_F240),
+			psHu32(0xc000), psHu32(0xc020), psHu32(0xc400), psHu32(0xc420), psHu32(0xe010), psHu32(0xf000), psHu32(0xf010),
+			psxHu32(0x1528), psxHu32(0x1524), psxHu32(0x1538), psxHu32(0x1574),
+			sif0.ee.busy, sif0.iop.busy, sif1.ee.busy, sif1.iop.busy);
 		ps2chip_log(1, text);
 	}
 
@@ -78,6 +88,12 @@ void ps2chip_vsync()
 
 	if (s_chip->stop)
 		Cpu->ExitExecution();
+}
+
+void ps2chip_gs_frame(const u32* pixels, int width, int height, int pitch)
+{
+	if (s_chip && s_chip->host.frame && pixels)
+		s_chip->host.frame(s_chip->host.opaque, pixels, width, height, pitch);
 }
 
 // The BIOS ps2_emu placed in the boot ROM the bridge exposes (PCSX2's BiosTools.cpp loads it from a file)
@@ -128,6 +144,9 @@ extern "C"
 		Cpu = &intCpu;
 		CpuVU0 = &CpuIntVU0;
 		CpuVU1 = &CpuIntVU1;
+
+		// The GS, software rendering into its local memory, on the registers the EE writes
+		ps2chip_gs_open(PS2MEM_GS);
 		return s_chip;
 	}
 

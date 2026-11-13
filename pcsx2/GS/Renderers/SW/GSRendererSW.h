@@ -60,6 +60,18 @@ protected:
 	GIFRegDIMX m_last_dimx = {};
 	GSVector4i m_dimx[8] = {};
 
+#ifdef PS2_CHIP_BUILD
+	// ps2_chip: the last buffer GetOutput read into m_output (32-bit pixels, a pitch of 4096 bytes)
+	int m_chip_output_w = 0;
+	int m_chip_output_h = 0;
+	bool m_chip_output_valid = false;
+
+public:
+	bool ReadDisplay(int circuit, const u8*& pixels, int& width, int& height, int& pitch) override;
+
+protected:
+#endif
+
 	void Reset(bool hardware_reset) override;
 	void VSync(u32 field, bool registers_written, bool idle_frame) override;
 	GSTexture* GetOutput(int i, float& scale, int& y_offset) override;

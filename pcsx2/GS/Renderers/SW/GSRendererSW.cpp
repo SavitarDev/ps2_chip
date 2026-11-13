@@ -113,7 +113,14 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 	const int w = curFramebuffer.FBW * 64;
 	const int h = framebufferSize.y;
 
+#ifdef PS2_CHIP_BUILD
+	// ps2_chip: no render device; the displayed buffer is read into m_output for the host
+	m_chip_output_w = w;
+	m_chip_output_h = h;
+	if (true)
+#else
 	if (g_gs_device->ResizeRenderTarget(&m_texture[index], w, h, false, false))
+#endif
 	{
 		const GSLocalMemory::psm_t& psm = GSLocalMemory::m_psm[curFramebuffer.PSM];
 		constexpr int pitch = 1024 * 4;
@@ -177,6 +184,10 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 			psm.rtx(m_mem, m_mem.GetOffset(curFramebuffer.Block(), curFramebuffer.FBW, curFramebuffer.PSM), rwh.ralign<Align_Outside>(psm.bs), &m_output[top + left], pitch, texa);
 		}
 
+#ifdef PS2_CHIP_BUILD
+		m_chip_output_valid = true;
+		return nullptr;
+#endif
 		m_texture[index]->Update(out_r, m_output, pitch);
 
 		if (GSConfig.SaveFrame && GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))
@@ -188,6 +199,27 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 	scale = 1.0f;
 	return m_texture[index];
 }
+
+#ifdef PS2_CHIP_BUILD
+// ps2_chip: the buffer a read circuit of the PCRTC displays, as 32-bit pixels
+bool GSRendererSW::ReadDisplay(int circuit, const u8*& pixels, int& width, int& height, int& pitch)
+{
+	float scale;
+	int y_offset;
+
+	m_chip_output_valid = false;
+	GetOutput(circuit, scale, y_offset);
+
+	if (!m_chip_output_valid)
+		return false;
+
+	pixels = m_output;
+	width = m_chip_output_w;
+	height = m_chip_output_h;
+	pitch = 1024 * 4;
+	return true;
+}
+#endif
 
 GSTexture* GSRendererSW::GetFeedbackOutput(float& scale)
 {

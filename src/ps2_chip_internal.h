@@ -25,3 +25,9 @@ void ps2chip_vsync();
 
 // Whether the EE thread has been asked to stop (ps2_chip.cpp)
 bool ps2chip_stop_requested();
+
+// The GS (gs_glue.cpp): created on the GS registers' memory, and the frame it shows at a vertical blank (nullptr
+// when the PCRTC shows nothing)
+void ps2chip_gs_open(u8* basemem);
+void ps2chip_gs_close();
+void ps2chip_gs_frame(const u32* pixels, int width, int height, int pitch);
