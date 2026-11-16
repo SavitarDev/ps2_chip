@@ -58,6 +58,17 @@ static ProcessorFeatures getProcessorFeatures()
 	ProcessorFeatures features = {};
 #if defined(_M_X86)
 	features.vectorISA = getCurrentISA();
+
+	// ps2_chip: everything is compiled once, for the ISA the compiler targets (/arch:AVX2), so that ISA is there
+	// whenever this code runs at all; the detection above, made while the DLL loads, has given SSE4, and then the
+	// software renderer's code generator stopped at its first AVX instruction
+#if defined(__AVX2__)
+	if (features.vectorISA < ProcessorFeatures::VectorISA::AVX2)
+		features.vectorISA = ProcessorFeatures::VectorISA::AVX2;
+#elif defined(__AVX__)
+	if (features.vectorISA < ProcessorFeatures::VectorISA::AVX)
+		features.vectorISA = ProcessorFeatures::VectorISA::AVX;
+#endif
 	features.hasFMA = cpuinfo_has_x86_fma3();
 	features.hasBMI2 = cpuinfo_has_x86_bmi() && cpuinfo_has_x86_bmi2();
 	if (const char* over = getenv("OVERRIDE_FMA"))

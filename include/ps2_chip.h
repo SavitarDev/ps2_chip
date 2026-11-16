@@ -25,7 +25,7 @@ extern "C" {
 #define PS2_CHIP_API
 #endif
 
-#define PS2_CHIP_INTERFACE_VERSION 1
+#define PS2_CHIP_INTERFACE_VERSION 3
 
 typedef struct ps2_chip_host
 {
@@ -43,8 +43,13 @@ typedef struct ps2_chip_host
 	/* A line of the core's log. */
 	void (*log)(void* opaque, int level, const char* message);
 
-	/* A finished frame: the displayed GS buffer as the PCRTC shows it, 32-bit RGBA. */
-	void (*frame)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t height, uint32_t pitch);
+	/* A finished frame: the displayed GS buffer as the PCRTC shows it, 32-bit RGBA, and the field of an interlaced
+	   signal the vertical blank begins (0 the even lines, 1 the odd ones, as PCSX2's GSvsync gives it). */
+	void (*frame)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t height, uint32_t pitch, uint32_t field);
+
+	/* How the EE (R5900) and the VUs run: 0 interpreter, 1 recompiler. */
+	uint32_t ee_core;
+	uint32_t vu_core;
 } ps2_chip_host;
 
 typedef struct ps2_chip ps2_chip;

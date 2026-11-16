@@ -14,15 +14,39 @@
 #include "IopMem.h"
 #include "IopHw.h"
 #include "IopDma.h"
+#include "Hw.h"
 #include "Sif.h"
 #include "common/AlignedMalloc.h"
 
 #include "ps2_chip_internal.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 u8* g_ps2chip_iop_ram = nullptr;
+
+// PROOF OF CONCEPT: a minimum time between the IOP starting a SIF0 transfer (its reply to the EE) and the IOP being
+// told of the next SIF1 transfer (a new command from the EE). ps2_emu's software IOP needs about 0.5 ms of host time
+// per SIF exchange (its hardware accesses are messages to an SPE) while the EE runs at full speed; a game that polls
+// an IOP RPC server in a loop (Persona 3 FES asks sdrdrv, RPC 0x90f0, ~1800 times a second) then keeps the
+// high-priority server thread busy for good, and the IOP's lower-priority threads (libsd's 240 Hz tick, ADX
+// streaming), which the game waits for, never run. On the console the IOP is idle again long before the next
+// command comes. The EE thread waits out the rest of the gap.
+static std::chrono::steady_clock::time_point s_sif0_started;
+
+static void wait_sif1_gap()
+{
+	constexpr long long s_gap_us = 500;
+
+	const auto until = s_sif0_started + std::chrono::microseconds(s_gap_us);
+
+	while (std::chrono::steady_clock::now() < until)
+		std::this_thread::sleep_until(until);
+}
 
 IopVM_MemoryAllocMess* iopMem = nullptr;
 alignas(__pagealignsize) u8 iopHw[Ps2MemSize::IopHardware];
@@ -111,6 +135,7 @@ namespace
 			psxHu32(mem) = value;
 			if (value & 0x01000000)
 			{
+				s_sif0_started = std::chrono::steady_clock::now();
 				sif0.iop.busy = true;
 				sif0.iop.end = false;
 				SIF0Dma();
@@ -130,6 +155,11 @@ namespace
 			return;
 		case 0x10f4:
 			HW_DMA_ICR = dicr_write(HW_DMA_ICR, value);
+			return;
+		case 0x1450: // ICFG: bit 1 interrupts the EE (SBUS), as in PCSX2's IopHwWrite32
+			psxHu32(mem) = value;
+			if (value & (1 << 1))
+				hwIntcIrq(INTC_SBUS);
 			return;
 		default:
 			psxHu32(mem) = value;
@@ -159,6 +189,13 @@ u32 ps2chip_iop_read32(u32 iop_addr)
 		case 0x60: return 0;
 		default: return psxSu32(iop_addr);
 		}
+	}
+
+	if (iop_addr == 0x1f801450)
+	{
+		// ICFG bit 31 is set on the PS2 hardware of a PS3: the BIOS's XPARAM2 module tests it (its 0x348 returns
+		// ICFG & 0x80000000) and skips its whole job, which ends in the SIF register OSDSYS waits for, when clear
+		return psxHu32(iop_addr) | 0x80000000;
 	}
 
 	return psxHu32(iop_addr);
@@ -296,6 +333,12 @@ void iopIntcIrq(uint irq)
 
 void psxDmaInterrupt2(int n)
 {
+	if (n == 3)
+	{
+		// The IOP learns of the EE's command once the gap after its last reply has passed
+		wait_sif1_gap();
+	}
+
 	// SIF0 and SIF1 DMA interrupts cannot be suppressed (PCSX2's IopHw.cpp)
 	bool fire_interrupt = n == 2 || n == 3;
 

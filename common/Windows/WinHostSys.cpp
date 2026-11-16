@@ -345,7 +345,12 @@ LONG PageFaultHandler::ExceptionHandler(PEXCEPTION_POINTERS exi)
 bool PageFaultHandler::Install(Error* error)
 {
 	std::unique_lock lock(s_exception_handler_mutex);
-	pxAssertRel(!s_installed, "Page fault handler has already been installed.");
+
+	// ps2_chip: PCSX2 installs the handler once per process, but ps2_chip allocates the PS2's memory (and so
+	// calls this) each time the host starts the chip, which RPCS3 does on every boot of ps2_emu in one session.
+	// The vectored handler is process-wide and only acts on faults in the fastmem area, so it stays installed.
+	if (s_installed)
+		return true;
 
 	PVOID handle = AddVectoredExceptionHandler(1, ExceptionHandler);
 	if (!handle)

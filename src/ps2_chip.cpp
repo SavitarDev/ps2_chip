@@ -14,6 +14,11 @@
 #include "IopHw.h"
 #include "Sif.h"
 #include "GS.h"
+#include "DebugTools/Debug.h"
+#include "Vif_Dynarec.h"
+#include "GS/MultiISA.h"
+#include "common/emitter/x86emitter.h"
+#include "cpuinfo.h"
 
 #include "ps2_chip.h"
 #include "ps2_chip_internal.h"
@@ -24,6 +29,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 struct ps2_chip
 {
@@ -60,20 +66,6 @@ void ps2chip_vsync()
 
 	s_chip->frames++;
 
-	if (s_chip->frames % 60 == 0)
-	{
-		// The SIF from both sides: the SBUS registers, EE DMA channels 5 (SIF0) and 6 (SIF1), IOP channels 9 and 10
-		char text[512];
-		std::snprintf(text, sizeof(text),
-			"ps2_chip: %llu frames, EE pc 0x%08x | SIF MSCOM %08x SMCOM %08x MSFLG %08x SMFLG %08x CTRL %08x | EE ch5 CHCR %08x QWC %x ch6 CHCR %08x QWC %x D_STAT %08x INTC %08x/%08x | IOP ch9 CHCR %08x BCR %08x ch10 CHCR %08x DICR2 %08x | sif0 ee %d iop %d sif1 ee %d iop %d",
-			static_cast<unsigned long long>(s_chip->frames), cpuRegs.pc,
-			psHu32(SBUS_F200), psHu32(SBUS_F210), psHu32(SBUS_F220), psHu32(SBUS_F230), psHu32(SBUS_F240),
-			psHu32(0xc000), psHu32(0xc020), psHu32(0xc400), psHu32(0xc420), psHu32(0xe010), psHu32(0xf000), psHu32(0xf010),
-			psxHu32(0x1528), psxHu32(0x1524), psxHu32(0x1538), psxHu32(0x1574),
-			sif0.ee.busy, sif0.iop.busy, sif1.ee.busy, sif1.iop.busy);
-		ps2chip_log(1, text);
-	}
-
 	// The EE runs no faster than the console: one frame every 1/59.94 s
 	const auto now = std::chrono::steady_clock::now();
 	const auto frame = std::chrono::microseconds(16683);
@@ -90,10 +82,24 @@ void ps2chip_vsync()
 		Cpu->ExitExecution();
 }
 
-void ps2chip_gs_frame(const u32* pixels, int width, int height, int pitch)
+void ps2chip_gs_frame(const u32* pixels, int width, int height, int pitch, u32 field)
 {
-	if (s_chip && s_chip->host.frame && pixels)
-		s_chip->host.frame(s_chip->host.opaque, pixels, width, height, pitch);
+	if (!s_chip || !s_chip->host.frame)
+		return;
+
+	// With both read circuits of the PCRTC off the GS still outputs a picture, a black one (640x448 as the
+	// NTSC display area the BIOS sets)
+	static const std::vector<u32> s_black(640 * 448, 0);
+
+	if (!pixels)
+	{
+		pixels = s_black.data();
+		width = 640;
+		height = 448;
+		pitch = 640 * 4;
+	}
+
+	s_chip->host.frame(s_chip->host.opaque, pixels, width, height, pitch, field);
 }
 
 // The BIOS ps2_emu placed in the boot ROM the bridge exposes (PCSX2's BiosTools.cpp loads it from a file)
@@ -103,16 +109,48 @@ void CopyBIOSToMemory()
 		std::memcpy(eeMem->ROM, s_chip->host.rom, sizeof(eeMem->ROM));
 }
 
-static void configure()
+static void configure(const ps2_chip_host& host)
 {
-	// Interpreters only, no threads of PCSX2's own: the host decides where the core runs
-	EmuConfig.Cpu.Recompiler.EnableEE = false;
+	// The EE and the VUs as the host chose (interpreter or PCSX2's recompilers); no IOP of PCSX2's (ps2_emu's is the
+	// IOP), no fastmem (the EE's memory is reached through the vtlb only) and no threads of PCSX2's own: the host
+	// decides where the core runs
+	EmuConfig.Cpu.Recompiler.EnableEE = host.ee_core != 0;
 	EmuConfig.Cpu.Recompiler.EnableIOP = false;
-	EmuConfig.Cpu.Recompiler.EnableVU0 = false;
-	EmuConfig.Cpu.Recompiler.EnableVU1 = false;
+	EmuConfig.Cpu.Recompiler.EnableVU0 = host.vu_core != 0;
+	EmuConfig.Cpu.Recompiler.EnableVU1 = host.vu_core != 0;
 	EmuConfig.Cpu.Recompiler.EnableFastmem = false;
 	EmuConfig.Speedhacks.vuThread = false;
 	EmuConfig.EnableFastBoot = false;
+}
+
+// PCSX2's VMManager::InitializeCPUProviders and UpdateCPUImplementations, without the IOP's
+static void initialize_cpu_providers()
+{
+	cpuinfo_initialize();
+	x86Emitter::use_avx = g_cpu.vectorISA >= ProcessorFeatures::VectorISA::AVX;
+
+	recCpu.Reserve();
+	CpuMicroVU0.Reserve();
+	CpuMicroVU1.Reserve();
+	VifUnpackSSE_Init();
+
+	Cpu = EmuConfig.Cpu.Recompiler.EnableEE ? &recCpu : &intCpu;
+	CpuVU0 = EmuConfig.Cpu.Recompiler.EnableVU0 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU0) : static_cast<BaseVUmicroCPU*>(&CpuIntVU0);
+	CpuVU1 = EmuConfig.Cpu.Recompiler.EnableVU1 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU1) : static_cast<BaseVUmicroCPU*>(&CpuIntVU1);
+
+	char text[128];
+	std::snprintf(text, sizeof(text), "ps2_chip: EE %s, VU %s", EmuConfig.Cpu.Recompiler.EnableEE ? "recompiler" : "interpreter",
+		EmuConfig.Cpu.Recompiler.EnableVU0 ? "recompiler (microVU)" : "interpreter");
+	ps2chip_log(1, text);
+}
+
+static void shutdown_cpu_providers()
+{
+	dVifRelease(1);
+	dVifRelease(0);
+	CpuMicroVU1.Shutdown();
+	CpuMicroVU0.Shutdown();
+	recCpu.Shutdown();
 }
 
 extern "C"
@@ -131,7 +169,7 @@ extern "C"
 		s_chip->host = *host;
 		g_ps2chip_iop_ram = host->iop_ram;
 
-		configure();
+		configure(*host);
 
 		if (!SysMemory::Allocate())
 		{
@@ -141,9 +179,7 @@ extern "C"
 			return nullptr;
 		}
 
-		Cpu = &intCpu;
-		CpuVU0 = &CpuIntVU0;
-		CpuVU1 = &CpuIntVU1;
+		initialize_cpu_providers();
 
 		// The GS, software rendering into its local memory, on the registers the EE writes
 		ps2chip_gs_open(PS2MEM_GS);
@@ -160,6 +196,10 @@ extern "C"
 		if (chip->ee_thread.joinable())
 			chip->ee_thread.join();
 
+		// The GS renderer and its local memory go with the chip: the host may start a new one in the same process
+		ps2chip_gs_close();
+
+		shutdown_cpu_providers();
 		SysMemory::Release();
 		s_chip = nullptr;
 		delete chip;
@@ -182,10 +222,18 @@ extern "C"
 		SysMemory::Reset();
 		cpuReset();
 		hwReset();
+		// PCSX2's VMManager::Internal::ClearCPUExecutionCaches
 		Cpu->Reset();
 		psxCpu->Reset();
+
+		// mVU's VU0 needs to be properly initialized for macro mode even if it's not used for micro mode
+		if (EmuConfig.Cpu.Recompiler.EnableEE && !EmuConfig.Cpu.Recompiler.EnableVU0)
+			CpuMicroVU0.Reset();
+
 		CpuVU0->Reset();
 		CpuVU1->Reset();
+		dVifReset(0);
+		dVifReset(1);
 
 		ps2chip_log(1, "ps2_chip: EE reset, starting at the boot ROM");
 

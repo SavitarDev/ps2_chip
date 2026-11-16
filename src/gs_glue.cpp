@@ -17,7 +17,10 @@
 
 #include "ps2_chip_internal.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 std::unique_ptr<GSRenderer> g_gs_renderer;
@@ -86,11 +89,11 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 
 	if ((en2 && ReadDisplay(1, pixels, width, height, pitch)) || (en1 && ReadDisplay(0, pixels, width, height, pitch)))
 	{
-		ps2chip_gs_frame(reinterpret_cast<const u32*>(pixels), width, height, pitch);
+		ps2chip_gs_frame(reinterpret_cast<const u32*>(pixels), width, height, pitch, field);
 	}
 	else
 	{
-		ps2chip_gs_frame(nullptr, 0, 0, 0);
+		ps2chip_gs_frame(nullptr, 0, 0, 0, field);
 	}
 
 	g_perfmon.EndFrame(idle_frame);
@@ -114,7 +117,8 @@ void ps2chip_gs_open(u8* basemem)
 	GSConfig = EmuConfig.GS;
 	GSVertexSW::InitStatic();
 
-	// One rasterizer thread besides the EE's: the EE thread waits on it at every vertical blank
+	// No rasterizer threads besides the EE's: the EE thread draws every primitive itself. PCSX2's extra threads
+	// did not make a full-screen movie faster here, and the EE recompiler crashed twice in movies while they ran.
 	g_gs_renderer = std::unique_ptr<GSRenderer>(MULTI_ISA_SELECT(makeGSRendererSW)(0));
 	g_gs_renderer->SetRegsMem(basemem);
 	g_gs_renderer->ResetPCRTC();
@@ -260,6 +264,10 @@ void GSFreeWrappedMemory(void* ptr, size_t size, size_t repeat)
 	}
 
 	VirtualFreeEx(GetCurrentProcess(), ptr, 0, MEM_RELEASE);
+
+	// PCSX2 frees this once per process and leaves the mapping's handle open; ps2_chip frees it every time the
+	// host stops the chip, so the handle is closed
+	CloseHandle(s_fh);
 	s_fh = NULL;
 }
 

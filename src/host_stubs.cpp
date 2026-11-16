@@ -141,14 +141,18 @@ void Gif_AddBlankGSPacket(u32, GIF_PATH) {}
 void Gif_MTGS_Wait(bool) {}
 
 // -----------------------------------------------------------------------------------------------------------------
-// The VIF and VU dynarecs and fastmem are not built (interpreters only)
+// What the EE recompiler shares with PCSX2's IOP recompiler, which is not built (ps2_emu's IOP is the IOP): its
+// constant-register tracking, never set here
 
-void dVifReset(int) {}
-template <int idx> void dVifUnpack(const u8*, bool) {}
-template void dVifUnpack<0>(const u8*, bool);
-template void dVifUnpack<1>(const u8*, bool);
+u32 g_psxConstRegs[32];
+u32 g_psxHasConstReg;
+u32 g_psxFlushedConstReg;
 
-void vtlb_DynBackpatchLoadStore(uptr, u32, u32, u32, u32, u32, u8, u8, u8, bool, bool, bool) {}
+// Game patches (PCSX2's pnach and GameDB patches) are not applied: the EE runs what the disc has
+namespace Patch
+{
+	void ApplyDynamicPatches(u32) {}
+}
 
 // -----------------------------------------------------------------------------------------------------------------
 // IOP-side devices: ps2_emu's
