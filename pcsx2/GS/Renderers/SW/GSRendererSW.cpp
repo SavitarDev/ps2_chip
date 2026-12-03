@@ -115,8 +115,6 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 
 #ifdef PS2_CHIP_BUILD
 	// ps2_chip: no render device; the displayed buffer is read into m_output for the host
-	m_chip_output_w = w;
-	m_chip_output_h = h;
 	if (true)
 #else
 	if (g_gs_device->ResizeRenderTarget(&m_texture[index], w, h, false, false))
@@ -137,6 +135,14 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 		bool w_wrap = false;
 
 		PCRTCDisplays.RemoveFramebufferOffset(i);
+#ifdef PS2_CHIP_BUILD
+		// m_output begins at the block the read begins in: what was read, and where in it the circuit's DBX and
+		// DBY are (the offset RemoveFramebufferOffset leaves in the rectangle)
+		m_chip_output_w = w + off_x_end - off_x;
+		m_chip_output_h = h + off_y_end - off_y;
+		m_chip_output_offset_x = curFramebuffer.framebufferRect.x;
+		m_chip_output_offset_y = curFramebuffer.framebufferRect.y;
+#endif
 		// Need to read it in 2 parts, since you can't do a split rect.
 		if (r.bottom >= 2048)
 		{
@@ -202,7 +208,7 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 
 #ifdef PS2_CHIP_BUILD
 // ps2_chip: the buffer a read circuit of the PCRTC displays, as 32-bit pixels
-bool GSRendererSW::ReadDisplay(int circuit, const u8*& pixels, int& width, int& height, int& pitch)
+bool GSRendererSW::ReadDisplay(int circuit, const u8*& pixels, int& width, int& height, int& pitch, int& offset_x, int& offset_y)
 {
 	float scale;
 	int y_offset;
@@ -217,6 +223,8 @@ bool GSRendererSW::ReadDisplay(int circuit, const u8*& pixels, int& width, int& 
 	width = m_chip_output_w;
 	height = m_chip_output_h;
 	pitch = 1024 * 4;
+	offset_x = m_chip_output_offset_x;
+	offset_y = m_chip_output_offset_y;
 	return true;
 }
 #endif

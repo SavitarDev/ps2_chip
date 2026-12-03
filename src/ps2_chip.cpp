@@ -119,24 +119,18 @@ void ps2chip_ee_pace()
 		ps2chip_ee_wait_until(target, true);
 }
 
-void ps2chip_gs_frame(const u32* pixels, int width, int height, int pitch, u32 field)
+void ps2chip_gs_field(const u32* pixels, int width, int lines, int pitch, int x0, int y0, u32 background, u32 field, u32 standard, u32 interlaced)
 {
-	if (!s_chip || !s_chip->host.frame)
+	if (!s_chip || !s_chip->host.field)
 		return;
 
-	// With both read circuits of the PCRTC off the GS still outputs a picture, a black one (640x448 as the
-	// NTSC display area the BIOS sets)
-	static const std::vector<u32> s_black(640 * 448, 0);
-
+	// With both read circuits of the PCRTC off the field is all background
 	if (!pixels)
 	{
-		pixels = s_black.data();
-		width = 640;
-		height = 448;
-		pitch = 640 * 4;
+		width = lines = pitch = x0 = y0 = 0;
 	}
 
-	s_chip->host.frame(s_chip->host.opaque, pixels, width, height, pitch, field);
+	s_chip->host.field(s_chip->host.opaque, pixels, width, lines, pitch, x0, y0, background, field, standard, interlaced);
 }
 
 // The BIOS ps2_emu placed in the boot ROM the bridge exposes (PCSX2's BiosTools.cpp loads it from a file)

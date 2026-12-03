@@ -15,12 +15,16 @@
 
 #include "common/Timer.h"
 
+#include "ps2_chip.h"
 #include "ps2_chip_internal.h"
 
 #include <algorithm>
+#include <emmintrin.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <climits>
 #include <vector>
 
 std::unique_ptr<GSRenderer> g_gs_renderer;
@@ -77,25 +81,241 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	m_last_draw_n = s_n;
 	m_last_transfer_n = s_transfer_n;
 
-	// The read circuits the PCRTC has enabled (PMODE.EN1/EN2); circuit 2 is preferred, as PCSX2's
-	// GetOutput(-1) does
-	const u8* pixels = nullptr;
-	int width = 0;
-	int height = 0;
-	int pitch = 0;
-
-	const bool en1 = m_regs->PMODE.EN1;
-	const bool en2 = m_regs->PMODE.EN2;
-
-	if ((en2 && ReadDisplay(1, pixels, width, height, pitch)) || (en1 && ReadDisplay(0, pixels, width, height, pitch)))
+	// The field of the video signal the PCRTC put out: each read circuit's buffer placed on the signal by its
+	// DISPLAY register (DX and DW in video clocks, MAGH + 1 clocks a pixel; DY and DH in lines, MAGV + 1 lines a
+	// buffer line), then merged as PCSX2's merge circuit does (GSDevice::Merge, the merge shaders): circuit 2, or
+	// with SLBG the background colour, is the background, and circuit 1 is blended over it with ALP (MMOD 1) or
+	// its pixels' alpha doubled (MMOD 0). On an interlaced signal (SMODE2.INT) DY and DH count the lines of both
+	// fields, the field's lines being every other one; a buffer in field mode (FFMD) holds the field's lines only.
+	struct circuit
 	{
-		ps2chip_gs_frame(reinterpret_cast<const u32*>(pixels), width, height, pitch, field);
-	}
-	else
+		bool used = false;
+		std::vector<u32> pixels;
+		int width = 0, height = 0, offset_x = 0, offset_y = 0;
+		int dx = 0, dy = 0, magh = 1, magv = 1, dw = 0, dh = 0;
+	};
+
+	circuit circuits[2];
+	const bool interlaced = m_regs->SMODE2.INT;
+	const bool field_mode = interlaced && m_regs->SMODE2.FFMD;
+
+	// The signal's field. PCSX2 flips CSR.FIELD only when SMODE1's CMOD is not 0 (Counters.cpp,
+	// IsProgressiveVideoMode), so with a 1080i signal (CMOD 0) every field it gives is field 0; the signal is
+	// interlaced (SMODE2.INT, two fields of 1125 half-lines a frame), and its fields alternate here.
+	// APPROXIMATION: CSR.FIELD as the EE reads it still follows PCSX2; whether the PCRTC reads a frame buffer's odd
+	// lines for the second field of a 1080i signal has not been determined.
+	static u32 s_hd_field = 0;
+	if (interlaced && GetVideoMode() == GSVideoMode::HDTV_1080I)
+		field = s_hd_field ^= 1;
+
+	for (int i = 0; i < 2; i++)
 	{
-		ps2chip_gs_frame(nullptr, 0, 0, 0, field);
+		const bool enabled = i == 0 ? m_regs->PMODE.EN1 : m_regs->PMODE.EN2 && !m_regs->PMODE.SLBG;
+		const u8* pixels = nullptr;
+		int width = 0, height = 0, pitch = 0, offset_x = 0, offset_y = 0;
+
+		if (!enabled || !ReadDisplay(i, pixels, width, height, pitch, offset_x, offset_y) || width <= 0 || height <= 0)
+			continue;
+
+		circuit& c = circuits[i];
+		const auto& display = m_regs->DISP[i].DISPLAY;
+		c.used = true;
+		c.width = width;
+		c.height = height;
+		c.offset_x = offset_x;
+		c.offset_y = offset_y;
+		c.pixels.resize(static_cast<size_t>(width) * height);
+
+		for (int y = 0; y < height; y++)
+			std::memcpy(&c.pixels[static_cast<size_t>(y) * width], pixels + static_cast<size_t>(y) * pitch, static_cast<size_t>(width) * 4);
+
+		c.dx = display.DX;
+		c.dy = display.DY;
+		c.magh = display.MAGH + 1;
+		c.magv = display.MAGV + 1;
+		c.dw = display.DW + 1;
+		c.dh = display.DH + 1;
 	}
 
+	// The buffer line a circuit shows on line l of the field, or -1
+	const auto buffer_line = [&](const circuit& c, int l) -> int
+	{
+		const int d = (interlaced ? l * 2 + static_cast<int>(field & 1) : l) - c.dy;
+
+		if (d < 0 || d >= c.dh)
+			return -1;
+
+		const int line = c.offset_y + (field_mode ? d >> 1 : d) / c.magv;
+		return line < c.height ? line : -1;
+	};
+
+	// The clocks and lines either circuit covers
+	int x0 = INT_MAX, x1 = 0, y0 = INT_MAX, y1 = 0;
+
+	for (const circuit& c : circuits)
+	{
+		if (!c.used)
+			continue;
+
+		x0 = std::min(x0, c.dx);
+		x1 = std::max(x1, c.dx + c.dw);
+
+		for (int l = 0; l < 1024; l++)
+		{
+			if (buffer_line(c, l) >= 0)
+			{
+				y0 = std::min(y0, l);
+				y1 = std::max(y1, l + 1);
+			}
+		}
+	}
+
+	const u32 background = m_regs->BGCOLOR.R | m_regs->BGCOLOR.G << 8 | m_regs->BGCOLOR.B << 16;
+
+	// The signal's standard, as PCSX2 tells it from SMODE1 (GSState::GetVideoMode)
+	u32 standard = PS2_CHIP_VIDEO_UNKNOWN;
+
+	switch (GetVideoMode())
+	{
+	case GSVideoMode::NTSC: standard = PS2_CHIP_VIDEO_NTSC; break;
+	case GSVideoMode::PAL: standard = PS2_CHIP_VIDEO_PAL; break;
+	case GSVideoMode::SDTV_480P: standard = PS2_CHIP_VIDEO_480P; break;
+	case GSVideoMode::HDTV_720P: standard = PS2_CHIP_VIDEO_720P; break;
+	case GSVideoMode::HDTV_1080I: standard = PS2_CHIP_VIDEO_1080I; break;
+	case GSVideoMode::VESA: standard = PS2_CHIP_VIDEO_VESA; break;
+	default: break;
+	}
+
+	if (x0 >= x1 || y0 >= y1)
+	{
+		ps2chip_gs_field(nullptr, 0, 0, 0, 0, 0, background, field, standard, interlaced);
+		g_perfmon.EndFrame(idle_frame);
+		return;
+	}
+
+	static std::vector<u32> s_signal;
+	const int width = x1 - x0;
+	const int lines = y1 - y0;
+	s_signal.assign(static_cast<size_t>(width) * lines, background);
+
+	const bool alp_mode = m_regs->PMODE.MMOD;
+	const u32 alp = m_regs->PMODE.ALP;
+
+	// The buffer column a circuit shows at each of its clocks (MAGH + 1 clocks a pixel), or -1 past the buffer
+	const auto columns = [](const circuit& c, std::vector<int>& col)
+	{
+		col.resize(c.dw);
+
+		for (int x = 0, px = c.offset_x, n = 0; x < c.dw; x++)
+		{
+			col[x] = px < c.width ? px : -1;
+
+			if (++n == c.magh)
+			{
+				n = 0;
+				px++;
+			}
+		}
+	};
+
+	static std::vector<int> s_columns[2];
+
+	for (int i = 0; i < 2; i++)
+	{
+		if (circuits[i].used)
+			columns(circuits[i], s_columns[i]);
+	}
+
+	// Circuit 1 over the background: (top * a + bottom * (255 - a) + 127) / 255 for each of R, G and B, two of them
+	// at once in the lanes of a word; (v + 1 + (v >> 8)) >> 8 is v / 255 for every v these sums reach (up to 65152)
+	const auto blend = [](u32 top, u32 bottom, u32 a) -> u32
+	{
+		const u32 na = 255 - a;
+		const u32 rb = (top & 0xff00ff) * a + (bottom & 0xff00ff) * na + 0x7f007f;
+		const u32 g = ((top >> 8) & 0xff) * a + ((bottom >> 8) & 0xff) * na + 0x7f;
+		const u32 rb_q = ((rb + 0x10001 + ((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff;
+		const u32 g_q = (g + 1 + (g >> 8)) >> 8;
+		return rb_q | g_q << 8;
+	};
+
+	for (int l = y0; l < y1; l++)
+	{
+		u32* const out = &s_signal[static_cast<size_t>(l - y0) * width];
+
+		// Circuit 2: the background where it shows
+		if (const circuit& c = circuits[1]; c.used)
+		{
+			if (const int line = buffer_line(c, l); line >= 0)
+			{
+				const u32* const src = &c.pixels[static_cast<size_t>(line) * c.width];
+				const int* const col = s_columns[1].data();
+				u32* const dst = &out[c.dx - x0];
+
+				for (int x = 0; x < c.dw; x++)
+					dst[x] = col[x] >= 0 ? src[col[x]] : 0;
+			}
+		}
+
+		// Circuit 1 blended over it
+		if (const circuit& c = circuits[0]; c.used)
+		{
+			if (const int line = buffer_line(c, l); line >= 0)
+			{
+				const u32* const src = &c.pixels[static_cast<size_t>(line) * c.width];
+				const int* const col = s_columns[0].data();
+				u32* const dst = &out[c.dx - x0];
+
+				// Four clocks at a time: the same sums in 16-bit lanes, each at most 65152, so the same results
+				const __m128i zero = _mm_setzero_si128();
+				const __m128i one = _mm_set1_epi16(1);
+				const __m128i half = _mm_set1_epi16(0x7f);
+				const __m128i full = _mm_set1_epi16(255);
+				const __m128i rgb = _mm_set1_epi32(0xffffff);
+				int x = 0;
+
+				for (; x + 4 <= c.dw; x += 4)
+				{
+					const u32 t0 = col[x] >= 0 ? src[col[x]] : 0;
+					const u32 t1 = col[x + 1] >= 0 ? src[col[x + 1]] : 0;
+					const u32 t2 = col[x + 2] >= 0 ? src[col[x + 2]] : 0;
+					const u32 t3 = col[x + 3] >= 0 ? src[col[x + 3]] : 0;
+					const __m128i top = _mm_setr_epi32(t0, t1, t2, t3);
+					const __m128i bottom = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + x));
+					__m128i a_lo, a_hi;
+
+					if (alp_mode)
+					{
+						a_lo = a_hi = _mm_set1_epi16(static_cast<short>(alp));
+					}
+					else
+					{
+						const auto pixel_alpha = [](u32 t) { return static_cast<short>(std::min<u32>((t >> 24) * 2, 255)); };
+						const short a0 = pixel_alpha(t0), a1 = pixel_alpha(t1), a2 = pixel_alpha(t2), a3 = pixel_alpha(t3);
+						a_lo = _mm_setr_epi16(a0, a0, a0, a0, a1, a1, a1, a1);
+						a_hi = _mm_setr_epi16(a2, a2, a2, a2, a3, a3, a3, a3);
+					}
+
+					const auto mix = [&](__m128i t, __m128i b, __m128i a)
+					{
+						const __m128i v = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(t, a), _mm_mullo_epi16(b, _mm_sub_epi16(full, a))), half);
+						return _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(v, one), _mm_srli_epi16(v, 8)), 8);
+					};
+
+					const __m128i lo = mix(_mm_unpacklo_epi8(top, zero), _mm_unpacklo_epi8(bottom, zero), a_lo);
+					const __m128i hi = mix(_mm_unpackhi_epi8(top, zero), _mm_unpackhi_epi8(bottom, zero), a_hi);
+					_mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), _mm_and_si128(_mm_packus_epi16(lo, hi), rgb));
+				}
+
+				for (; x < c.dw; x++)
+				{
+					const u32 top = col[x] >= 0 ? src[col[x]] : 0;
+					dst[x] = blend(top, dst[x], alp_mode ? alp : std::min<u32>((top >> 24) * 2, 255));
+				}
+			}
+		}
+	}
+
+	ps2chip_gs_field(s_signal.data(), width, lines, width * 4, x0, y0, background, field, standard, interlaced);
 	g_perfmon.EndFrame(idle_frame);
 }
 
@@ -115,11 +335,17 @@ bool GSIsHardwareRenderer()
 void ps2chip_gs_open(u8* basemem)
 {
 	GSConfig = EmuConfig.GS;
+
+	// Each read circuit reads its buffer from DISPFB's DBX and DBY, as the console's PCRTC does. PCSX2's
+	// anti-blur, on by default, moves a circuit read one line off the other back onto it, which undoes the
+	// flicker filter of games that blend two circuits a line apart (Persona 3 FES: DBY 0 and 1, ALP 128).
+	GSConfig.PCRTCAntiBlur = false;
+
 	GSVertexSW::InitStatic();
 
-	// No rasterizer threads besides the EE's: the EE thread draws every primitive itself. PCSX2's extra threads
-	// did not make a full-screen movie faster here, and the EE recompiler crashed twice in movies while they ran.
-	g_gs_renderer = std::unique_ptr<GSRenderer>(MULTI_ISA_SELECT(makeGSRendererSW)(0));
+	// PCSX2's rasterizer threads (its default number of extra threads). Without them the EE thread draws every
+	// primitive itself, and meanwhile it carries out none of the IOP side's register accesses, which wait for it.
+	g_gs_renderer = std::unique_ptr<GSRenderer>(MULTI_ISA_SELECT(makeGSRendererSW)(GSConfig.SWExtraThreads));
 	g_gs_renderer->SetRegsMem(basemem);
 	g_gs_renderer->ResetPCRTC();
 	g_gs_renderer->UpdateRenderFixes();

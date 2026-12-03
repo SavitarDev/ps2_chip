@@ -43,4 +43,4 @@ bool ps2chip_stop_requested();
 // when the PCRTC shows nothing)
 void ps2chip_gs_open(u8* basemem);
 void ps2chip_gs_close();
-void ps2chip_gs_frame(const u32* pixels, int width, int height, int pitch, u32 field);
+void ps2chip_gs_field(const u32* pixels, int width, int lines, int pitch, int x0, int y0, u32 background, u32 field, u32 standard, u32 interlaced);
