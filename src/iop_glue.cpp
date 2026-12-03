@@ -19,34 +19,19 @@
 #include "common/AlignedMalloc.h"
 
 #include "ps2_chip_internal.h"
+#include <atomic>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 u8* g_ps2chip_iop_ram = nullptr;
-
-// PROOF OF CONCEPT: a minimum time between the IOP starting a SIF0 transfer (its reply to the EE) and the IOP being
-// told of the next SIF1 transfer (a new command from the EE). ps2_emu's software IOP needs about 0.5 ms of host time
-// per SIF exchange (its hardware accesses are messages to an SPE) while the EE runs at full speed; a game that polls
-// an IOP RPC server in a loop (Persona 3 FES asks sdrdrv, RPC 0x90f0, ~1800 times a second) then keeps the
-// high-priority server thread busy for good, and the IOP's lower-priority threads (libsd's 240 Hz tick, ADX
-// streaming), which the game waits for, never run. On the console the IOP is idle again long before the next
-// command comes. The EE thread waits out the rest of the gap.
-static std::chrono::steady_clock::time_point s_sif0_started;
-
-static void wait_sif1_gap()
-{
-	constexpr long long s_gap_us = 500;
-
-	const auto until = s_sif0_started + std::chrono::microseconds(s_gap_us);
-
-	while (std::chrono::steady_clock::now() < until)
-		std::this_thread::sleep_until(until);
-}
 
 IopVM_MemoryAllocMess* iopMem = nullptr;
 alignas(__pagealignsize) u8 iopHw[Ps2MemSize::IopHardware];
@@ -58,18 +43,45 @@ bool iopEventAction = false;
 u32 PSXCLK = 36864000;
 
 // -----------------------------------------------------------------------------------------------------------------
-// Writes from the IOP side (the bridge), applied on the EE thread where PCSX2 would run its IOP
+// Register accesses from the IOP side (the bridge), carried out on the EE thread where PCSX2 would run its IOP
+//
+// The IOP side is another thread (ps2_emu's, through the bridge). Its accesses are carried out in the order they
+// were made: a read waits for the EE thread to reach it, so that it sees every write made before it, as a
+// register of the hardware does. When reads were answered at once, with writes still waiting, ps2_emu now and
+// then handled one end of a SIF0 transfer twice and started the channel again from the TADR the last chain had
+// left, and the EE got packets of zeroes.
+//
+// While the EE thread waits for the host's clock (ps2chip_ee_pace), between two of its event tests, the core's
+// state is not in use: the IOP side's thread then carries its accesses out itself, at once, instead of waking the
+// EE thread and waiting to be woken in turn, and the EE thread goes on only once they are done. Each access of the
+// IOP side is a message to an SPU program and back already; two more thread wake-ups for each made an IOP RPC
+// exchange take about half a millisecond of host time, and a game that asks an IOP RPC server again as soon as it
+// answers (Persona 3 FES and sdrdrv) then kept the IOP's higher-priority server thread busy for good, while the
+// lower-priority threads the game waits for did not run.
 
 namespace
 {
-	struct pending_iop_write
+	struct iop_access
 	{
 		u32 addr;
 		u32 value;
+		u32* result; // a read: where its value goes
+		bool* done;
 	};
 
-	std::mutex s_iop_writes_mutex;
-	std::vector<pending_iop_write> s_iop_writes;
+	std::mutex s_iop_mutex;
+	std::condition_variable s_iop_request; // an access is waiting for the EE thread
+	std::condition_variable s_iop_reply; // a read was carried out
+	std::deque<iop_access> s_iop_accesses;
+	bool s_iop_applying = false;
+
+	// The EE thread waits in ps2chip_ee_wait_until, and the IOP side carried an access out meanwhile
+	bool s_ee_waiting = false;
+	bool s_ee_woken = false;
+
+	// How many accesses are queued: the EE thread looks at it at every event test (millions of times a second)
+	// and takes the lock only when there is something to do
+	std::atomic<u32> s_iop_queued{0};
 
 	// The IOP-side SIF registers (PCSX2's iopMemWrite32 for 0x1d000000)
 	void sif_write32_from_iop(u32 mem, u32 value)
@@ -135,7 +147,6 @@ namespace
 			psxHu32(mem) = value;
 			if (value & 0x01000000)
 			{
-				s_sif0_started = std::chrono::steady_clock::now();
 				sif0.iop.busy = true;
 				sif0.iop.end = false;
 				SIF0Dma();
@@ -168,13 +179,8 @@ namespace
 	}
 }
 
-void ps2chip_queue_iop_write(u32 iop_addr, u32 value)
-{
-	std::lock_guard lock(s_iop_writes_mutex);
-	s_iop_writes.push_back({iop_addr, value});
-}
-
-u32 ps2chip_iop_read32(u32 iop_addr)
+// What a register reads as, on the EE thread
+static u32 iop_read32(u32 iop_addr)
 {
 	if ((iop_addr >> 16) == 0x1d00)
 	{
@@ -201,23 +207,118 @@ u32 ps2chip_iop_read32(u32 iop_addr)
 	return psxHu32(iop_addr);
 }
 
-// Apply the writes the IOP made since the last time
-static void apply_iop_writes()
+// Carry out the accesses the IOP side made, in their order. With lock held; it is released around each access.
+static void apply_iop_accesses(std::unique_lock<std::mutex>& lock)
 {
-	std::vector<pending_iop_write> writes;
+	if (s_iop_applying)
+		return;
 
-	{
-		std::lock_guard lock(s_iop_writes_mutex);
-		writes.swap(s_iop_writes);
-	}
+	s_iop_applying = true;
 
-	for (const auto& w : writes)
+	while (!s_iop_accesses.empty())
 	{
-		if ((w.addr >> 16) == 0x1d00)
-			sif_write32_from_iop(w.addr, w.value);
+		const iop_access access = s_iop_accesses.front();
+		s_iop_accesses.pop_front();
+		s_iop_queued--;
+		lock.unlock();
+
+		u32 value = 0;
+
+		if (access.result)
+			value = iop_read32(access.addr);
+		else if ((access.addr >> 16) == 0x1d00)
+			sif_write32_from_iop(access.addr, access.value);
 		else
-			dma_write32_from_iop(w.addr, w.value);
+			dma_write32_from_iop(access.addr, access.value);
+
+		lock.lock();
+
+		if (access.result)
+		{
+			*access.result = value;
+			*access.done = true;
+			s_iop_reply.notify_all();
+		}
 	}
+
+	s_iop_applying = false;
+
+	// A waiting EE thread goes on once no access is being carried out
+	s_iop_reply.notify_all();
+}
+
+// The IOP side's thread carries the queued accesses out itself while the EE thread waits. With lock held.
+static void apply_iop_accesses_while_ee_waits(std::unique_lock<std::mutex>& lock)
+{
+	if (!s_ee_waiting)
+		return;
+
+	apply_iop_accesses(lock);
+	s_ee_woken = true;
+}
+
+void ps2chip_queue_iop_write(u32 iop_addr, u32 value)
+{
+	{
+		std::unique_lock lock(s_iop_mutex);
+		s_iop_accesses.push_back({iop_addr, value, nullptr, nullptr});
+		s_iop_queued++;
+		apply_iop_accesses_while_ee_waits(lock);
+	}
+
+	s_iop_request.notify_one();
+}
+
+u32 ps2chip_iop_read32(u32 iop_addr)
+{
+	u32 result = 0;
+	bool done = false;
+
+	std::unique_lock lock(s_iop_mutex);
+	s_iop_accesses.push_back({iop_addr, 0, &result, &done});
+	s_iop_queued++;
+	apply_iop_accesses_while_ee_waits(lock);
+	s_iop_request.notify_one();
+
+	while (!done)
+	{
+		if (s_iop_reply.wait_for(lock, std::chrono::milliseconds(1), [&] { return done; }))
+			break;
+
+		// Without an EE thread nothing else touches the core: the accesses are carried out here
+		if (!ps2chip_ee_running())
+			apply_iop_accesses(lock);
+		else
+			apply_iop_accesses_while_ee_waits(lock);
+	}
+
+	return result;
+}
+
+void ps2chip_ee_wait_until(std::chrono::steady_clock::time_point until, bool until_access)
+{
+	std::unique_lock lock(s_iop_mutex);
+	s_ee_waiting = true;
+	s_ee_woken = false;
+
+	while (std::chrono::steady_clock::now() < until)
+	{
+		if (!s_iop_accesses.empty() && !s_iop_applying)
+		{
+			apply_iop_accesses(lock);
+
+			if (until_access)
+				break;
+		}
+		else if (until_access && s_ee_woken)
+			break;
+		else
+			s_iop_request.wait_until(lock, until);
+	}
+
+	// The IOP side may be carrying accesses out: the EE goes on once they are done
+	s_iop_reply.wait(lock, [] { return !s_iop_applying; });
+	s_ee_waiting = false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------
@@ -274,9 +375,14 @@ static void IopTestEvent(IopEventId n, void (*callback)())
 		psxSetNextBranch(psxRegs.sCycle[n], psxRegs.eCycle[n]);
 }
 
+// PCSX2's iopWaitCycles (R3000A.cpp): with no event pending the IOP is looked at again after that many of its
+// cycles, as many EE cycles as eeWaitCycles. The EE's event test converts the distance to EE cycles in an int, so a
+// larger one overflows there and the EE takes an event test every 48 cycles.
+static constexpr u32 iopWaitCycles = 384;
+
 void iopEventTest()
 {
-	psxRegs.iopNextEventCycle = psxRegs.cycle + 0x7fffffff;
+	psxRegs.iopNextEventCycle = psxRegs.cycle + iopWaitCycles;
 
 	IopTestEvent(IopEvt_SIF0, sif0Interrupt);
 	IopTestEvent(IopEvt_SIF1, sif1Interrupt);
@@ -299,7 +405,13 @@ static void bridge_iop_reset()
 // Run the IOP for eeCycles EE cycles (8 EE cycles are one IOP cycle): returns the EE cycles left over
 static s32 bridge_iop_execute(s32 eeCycles)
 {
-	apply_iop_writes();
+	if (s_iop_queued.load(std::memory_order_acquire))
+	{
+		std::unique_lock lock(s_iop_mutex);
+		apply_iop_accesses(lock);
+	}
+
+	ps2chip_ee_pace();
 
 	if (eeCycles > 0)
 	{
@@ -333,12 +445,6 @@ void iopIntcIrq(uint irq)
 
 void psxDmaInterrupt2(int n)
 {
-	if (n == 3)
-	{
-		// The IOP learns of the EE's command once the gap after its last reply has passed
-		wait_sif1_gap();
-	}
-
 	// SIF0 and SIF1 DMA interrupts cannot be suppressed (PCSX2's IopHw.cpp)
 	bool fire_interrupt = n == 2 || n == 3;
 

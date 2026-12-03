@@ -35,8 +35,13 @@ struct ps2_chip
 {
 	ps2_chip_host host{};
 	std::thread ee_thread;
+	std::atomic<bool> ee_running{false};
 	std::atomic<bool> stop{false};
-	std::chrono::steady_clock::time_point next_vsync{};
+
+	// The EE's clock against the host's (ps2chip_ee_pace): a host time and the EE cycle it stands for
+	std::chrono::steady_clock::time_point pace_time{};
+	u64 pace_cycle = 0;
+	bool paced = false;
 	u64 frames = 0;
 };
 
@@ -54,6 +59,11 @@ void ps2chip_log(int level, const char* message)
 		s_chip->host.log(s_chip->host.opaque, level, message);
 }
 
+bool ps2chip_ee_running()
+{
+	return s_chip && s_chip->ee_running;
+}
+
 bool ps2chip_stop_requested()
 {
 	return s_chip && s_chip->stop.load();
@@ -66,20 +76,47 @@ void ps2chip_vsync()
 
 	s_chip->frames++;
 
-	// The EE runs no faster than the console: one frame every 1/59.94 s
-	const auto now = std::chrono::steady_clock::now();
-	const auto frame = std::chrono::microseconds(16683);
-
-	if (s_chip->next_vsync.time_since_epoch().count() == 0 || now - s_chip->next_vsync > std::chrono::milliseconds(100))
-		s_chip->next_vsync = now;
-
-	s_chip->next_vsync += frame;
-
-	if (s_chip->next_vsync > now)
-		std::this_thread::sleep_until(s_chip->next_vsync);
-
 	if (s_chip->stop)
 		Cpu->ExitExecution();
+}
+
+void ps2chip_ee_pace()
+{
+	if (!s_chip)
+		return;
+
+	// The EE runs no faster than the console: its cycles at 294.912 MHz against the host's clock. It is held at
+	// every event test, not only from one vertical blank to the next: the IOP side (ps2_emu) runs in real time,
+	// and an EE that ran a frame's cycles at once and then slept would answer it a frame later. Ahead of the host
+	// by more than a short slice, the EE thread waits until the host catches up or until the IOP side accesses a
+	// register, which the EE then answers at once, as the console's would.
+	constexpr auto slice = std::chrono::microseconds(250);
+	const auto now = std::chrono::steady_clock::now();
+
+	if (!s_chip->paced)
+	{
+		s_chip->pace_time = now;
+		s_chip->pace_cycle = cpuRegs.cycle;
+		s_chip->paced = true;
+		return;
+	}
+
+	// The cycles' time in whole seconds and the rest: cycles * 10^9 alone overflows 64 bits after 62.5 s of the EE's
+	// time (2^64 / 10^9 cycles), and the EE then seemed 62.5 s behind and its clock was taken again from the host's
+	const u64 cycles = cpuRegs.cycle - s_chip->pace_cycle;
+	const u64 ns = cycles / PS2CLK * 1'000'000'000 + cycles % PS2CLK * 1'000'000'000 / PS2CLK;
+	const auto target = s_chip->pace_time + std::chrono::nanoseconds(ns);
+
+	if (now - target > std::chrono::milliseconds(100))
+	{
+		// Far behind (a slow stretch of the host): the EE does not try to make it up
+		s_chip->pace_time = now;
+		s_chip->pace_cycle = cpuRegs.cycle;
+		return;
+	}
+
+	if (target - now > slice)
+		ps2chip_ee_wait_until(target, true);
 }
 
 void ps2chip_gs_frame(const u32* pixels, int width, int height, int pitch, u32 field)
@@ -218,6 +255,7 @@ extern "C"
 
 		chip->stop = false;
 		chip->frames = 0;
+		chip->paced = false;
 
 		SysMemory::Reset();
 		cpuReset();
@@ -237,10 +275,13 @@ extern "C"
 
 		ps2chip_log(1, "ps2_chip: EE reset, starting at the boot ROM");
 
+		chip->ee_running = true;
 		chip->ee_thread = std::thread([chip]()
 		{
 			while (!chip->stop)
 				Cpu->Execute();
+
+			chip->ee_running = false;
 		});
 	}
 
