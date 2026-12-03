@@ -25,7 +25,7 @@ extern "C" {
 #define PS2_CHIP_API
 #endif
 
-#define PS2_CHIP_INTERFACE_VERSION 5
+#define PS2_CHIP_INTERFACE_VERSION 6
 
 typedef struct ps2_chip_host
 {
@@ -55,9 +55,10 @@ typedef struct ps2_chip_host
 	void (*field)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t lines, uint32_t pitch, uint32_t x0,
 		uint32_t y0, uint32_t background, uint32_t field, uint32_t standard, uint32_t interlaced);
 
-	/* How the EE (R5900) and the VUs run: 0 interpreter, 1 recompiler. */
+	/* How the EE (R5900), VU0 and VU1 run: 0 interpreter, 1 recompiler. */
 	uint32_t ee_core;
-	uint32_t vu_core;
+	uint32_t vu0_core;
+	uint32_t vu1_core;
 } ps2_chip_host;
 
 /* The standard of the GS's video signal (ps2_chip_host::field) */

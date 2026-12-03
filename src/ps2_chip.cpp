@@ -147,8 +147,8 @@ static void configure(const ps2_chip_host& host)
 	// decides where the core runs
 	EmuConfig.Cpu.Recompiler.EnableEE = host.ee_core != 0;
 	EmuConfig.Cpu.Recompiler.EnableIOP = false;
-	EmuConfig.Cpu.Recompiler.EnableVU0 = host.vu_core != 0;
-	EmuConfig.Cpu.Recompiler.EnableVU1 = host.vu_core != 0;
+	EmuConfig.Cpu.Recompiler.EnableVU0 = host.vu0_core != 0;
+	EmuConfig.Cpu.Recompiler.EnableVU1 = host.vu1_core != 0;
 	EmuConfig.Cpu.Recompiler.EnableFastmem = false;
 	EmuConfig.Speedhacks.vuThread = false;
 	EmuConfig.EnableFastBoot = false;
@@ -170,8 +170,9 @@ static void initialize_cpu_providers()
 	CpuVU1 = EmuConfig.Cpu.Recompiler.EnableVU1 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU1) : static_cast<BaseVUmicroCPU*>(&CpuIntVU1);
 
 	char text[128];
-	std::snprintf(text, sizeof(text), "ps2_chip: EE %s, VU %s", EmuConfig.Cpu.Recompiler.EnableEE ? "recompiler" : "interpreter",
-		EmuConfig.Cpu.Recompiler.EnableVU0 ? "recompiler (microVU)" : "interpreter");
+	std::snprintf(text, sizeof(text), "ps2_chip: EE %s, VU0 %s, VU1 %s", EmuConfig.Cpu.Recompiler.EnableEE ? "recompiler" : "interpreter",
+		EmuConfig.Cpu.Recompiler.EnableVU0 ? "recompiler (microVU)" : "interpreter",
+		EmuConfig.Cpu.Recompiler.EnableVU1 ? "recompiler (microVU)" : "interpreter");
 	ps2chip_log(1, text);
 }
 
