@@ -234,8 +234,10 @@ static void apply_iop_accesses(std::unique_lock<std::mutex>& lock)
 		lock.lock();
 
 		if (access.result)
-		{
 			*access.result = value;
+
+		if (access.done)
+		{
 			*access.done = true;
 			s_iop_reply.notify_all();
 		}
@@ -259,6 +261,37 @@ static void apply_iop_accesses_while_ee_waits(std::unique_lock<std::mutex>& lock
 
 void ps2chip_queue_iop_write(u32 iop_addr, u32 value)
 {
+	// A start of SIF0 (DMA9 CHCR) returns once the core has carried it out. On the console the EE+GS chip's DMA
+	// reads the IOP's RAM as soon as the channel starts, and ps2_emu's IOP fills the buffer it has just handed to
+	// SIF0 with the next data right after this store (mcserv reads a file into one 0x2000 buffer at 0x86a00). The
+	// store queued and carried out later, when the EE thread reached its next event test (up to milliseconds when
+	// it was busy), let the next data overwrite the start of the buffer first: GTA San Andreas then found its save
+	// damaged ("Load Failed") when the card was assigned in game.
+	// APPROXIMATION: the core moves at once what the channel can move at that moment; the console's DMA takes the
+	// time of the bus, which has not been measured.
+	if (iop_addr == 0x1f801528 && (value & 0x01000000))
+	{
+		bool done = false;
+		std::unique_lock lock(s_iop_mutex);
+		s_iop_accesses.push_back({iop_addr, value, nullptr, &done});
+		s_iop_queued++;
+		apply_iop_accesses_while_ee_waits(lock);
+		s_iop_request.notify_one();
+
+		while (!done)
+		{
+			if (s_iop_reply.wait_for(lock, std::chrono::milliseconds(1), [&] { return done; }))
+				break;
+
+			if (!ps2chip_ee_running())
+				apply_iop_accesses(lock);
+			else
+				apply_iop_accesses_while_ee_waits(lock);
+		}
+
+		return;
+	}
+
 	{
 		std::unique_lock lock(s_iop_mutex);
 		s_iop_accesses.push_back({iop_addr, value, nullptr, nullptr});
