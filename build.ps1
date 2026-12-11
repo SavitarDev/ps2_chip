@@ -13,7 +13,12 @@ New-Item -ItemType Directory -Force $obj | Out-Null
 
 if (-not (Test-Path $envCache))
 {
-	$vcvars = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat'
+	# The newest Visual Studio with the x64 C++ tools, found by vswhere (installed with every edition)
+	$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+	if (-not (Test-Path $vswhere)) { throw 'vswhere.exe was not found: install Visual Studio 2022 or later with the C++ workload' }
+	$vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+	if (-not $vs) { throw 'No Visual Studio with the x64 C++ tools was found' }
+	$vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 	cmd /c "`"$vcvars`" >nul 2>nul && set" 2>$null | Set-Content $envCache
 }
 
