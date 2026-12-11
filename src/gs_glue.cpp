@@ -287,7 +287,7 @@ namespace
 	}
 
 	// The PCRTC's own thread. On the console the PCRTC is circuitry of the GS that puts the signal out while the EE
-	// runs; here the EE thread reads what the circuits show at the vertical blank, as the GS's state is then, and
+	// runs; here the GS thread reads what the circuits show at the vertical blank, as the GS's state is then, and
 	// this thread merges the field and hands it to the host. The merge (a millisecond or two) on the EE thread held
 	// up the IOP side's accesses and the EE: Grand Theft Auto: San Andreas times a streaming step that waits for
 	// its CD stream module on the IOP (CDSTREAM.IRX, RPC 4) and generates traffic only when it takes less than 4 ms.
