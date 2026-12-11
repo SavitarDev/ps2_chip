@@ -364,6 +364,10 @@ __fi void _cpuEventTest_Shared()
 	eeEventTestIsActive = true;
 	cpuRegs.nextEventCycle = cpuRegs.cycle + eeWaitCycles;
 	cpuRegs.lastEventCycle = cpuRegs.cycle;
+	// The GS's SIGNAL, FINISH and LABEL from VU1's packets, which the VU1 thread hands over (PCSX2 takes them only when
+	// the EE next deals with VU1 or VIF1: Grand Theft Auto: San Andreas then drew no HUD)
+	if (THREAD_VU1)
+		vu1Thread.Get_MTVUChanges();
 	// ---- INTC / DMAC (CPU-level Exceptions) -----------------
 	// Done first because exceptions raised during event tests need to be postponed a few
 	// cycles (fixes Grandia II [PAL], which does a spin loop on a vsync and expects to

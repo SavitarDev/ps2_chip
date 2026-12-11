@@ -61,15 +61,13 @@ protected:
 	GSVector4i m_dimx[8] = {};
 
 #ifdef PS2_CHIP_BUILD
-	// ps2_chip: the last buffer GetOutput read into m_output (32-bit pixels, a pitch of 4096 bytes)
-	int m_chip_output_w = 0;
-	int m_chip_output_h = 0;
-	int m_chip_output_offset_x = 0;
-	int m_chip_output_offset_y = 0;
-	bool m_chip_output_valid = false;
+	// ps2_chip: the read GetOutput found for the circuit it was called for
+	ChipDisplayRead m_chip_read = {};
+	bool m_chip_read_valid = false;
 
 public:
-	bool ReadDisplay(int circuit, const u8*& pixels, int& width, int& height, int& pitch, int& offset_x, int& offset_y) override;
+	bool PrepareDisplayRead(int circuit, ChipDisplayRead& read) override;
+	void ExecuteDisplayRead(const ChipDisplayRead& read, u8* output) override;
 
 protected:
 #endif

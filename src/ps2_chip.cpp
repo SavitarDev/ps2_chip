@@ -7,6 +7,7 @@
 #include "R5900.h"
 #include "R3000A.h"
 #include "VUmicro.h"
+#include "MTVU.h"
 #include "Memory.h"
 #include "Hw.h"
 #include "Config.h"
@@ -88,8 +89,11 @@ void ps2chip_ee_pace()
 	// The EE runs no faster than the console: its cycles at 294.912 MHz against the host's clock. It is held at
 	// every event test, not only from one vertical blank to the next: the IOP side (ps2_emu) runs in real time,
 	// and an EE that ran a frame's cycles at once and then slept would answer it a frame later. Ahead of the host
-	// by more than a short slice, the EE thread waits until the host catches up or until the IOP side accesses a
-	// register, which the EE then answers at once, as the console's would.
+	// by more than a short slice, the EE thread waits until the host catches up, carrying out the IOP side's register
+	// accesses meanwhile. An access does not end the wait: the EE then went on ahead of the host at every access,
+	// and while the IOP side was busy its cycles ran several times faster than the host's clock. Grand Theft Auto:
+	// San Andreas times a streaming step with the EE's timer 2 and generates traffic only when it takes less than
+	// 4 ms; it took 2 to 3 ms of the host's time and 12 to 19 ms of the EE's.
 	constexpr auto slice = std::chrono::microseconds(250);
 	const auto now = std::chrono::steady_clock::now();
 
@@ -116,7 +120,7 @@ void ps2chip_ee_pace()
 	}
 
 	if (target - now > slice)
-		ps2chip_ee_wait_until(target, true);
+		ps2chip_ee_wait_until(target);
 }
 
 void ps2chip_gs_field(const u32* pixels, int width, int lines, int pitch, int x0, int y0, u32 background, u32 field, u32 standard, u32 interlaced)
@@ -150,7 +154,10 @@ static void configure(const ps2_chip_host& host)
 	EmuConfig.Cpu.Recompiler.EnableVU0 = host.vu0_core != 0;
 	EmuConfig.Cpu.Recompiler.EnableVU1 = host.vu1_core != 0;
 	EmuConfig.Cpu.Recompiler.EnableFastmem = false;
-	EmuConfig.Speedhacks.vuThread = false;
+	// VU1 on a thread of its own (PCSX2's MTVU, which needs its recompiler), as on the console VU1 runs beside the EE.
+	// VU1 and the GS on the EE thread kept the EE 9 to 18 ms behind the host's clock in Grand Theft Auto: San Andreas,
+	// whose traffic depends on a streaming step's time (ps2chip_ee_pace).
+	EmuConfig.Speedhacks.vuThread = host.vu1_core != 0;
 	EmuConfig.EnableFastBoot = false;
 }
 
@@ -228,8 +235,11 @@ extern "C"
 		if (chip->ee_thread.joinable())
 			chip->ee_thread.join();
 
-		// The GS renderer and its local memory go with the chip: the host may start a new one in the same process
+		// The GS renderer and its local memory go with the chip: the host may start a new one in the same process. The
+		// GS thread may still wait for VU1's packets, so VU1 finishes first and stops last.
+		vu1Thread.WaitVU();
 		ps2chip_gs_close();
+		vu1Thread.Close();
 
 		shutdown_cpu_providers();
 		SysMemory::Release();
@@ -247,6 +257,10 @@ extern "C"
 
 		if (chip->ee_thread.joinable())
 			chip->ee_thread.join();
+
+		vu1Thread.WaitVU();
+		vu1Thread.Reset();
+		ps2chip_gs_wait();
 
 		chip->stop = false;
 		chip->frames = 0;

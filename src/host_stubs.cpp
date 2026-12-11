@@ -10,6 +10,8 @@
 #include "MTGS.h"
 #include "GS.h"
 #include "Gif_Unit.h"
+#include "MTVU.h"
+#include <thread>
 #include "Vif.h"
 #include "Vif_Dynarec.h"
 #include "CDVD/CDVD.h"
@@ -104,41 +106,92 @@ void ReadOSDConfigParames()
 }
 
 // -----------------------------------------------------------------------------------------------------------------
-// The GS. MTGS is PCSX2's GS thread; here the GS is called directly on the EE thread.
+// The GS. MTGS is PCSX2's GS thread; here the GS has a thread of its own as well (gs_glue.cpp)
 
 namespace MTGS
 {
-	void WaitGS(bool, bool, bool) {}
+	void WaitGS(bool, bool, bool)
+	{
+		ps2chip_gs_wait();
+	}
 
 	void ResetGS(bool hardware_reset)
 	{
-		GSreset(hardware_reset);
+		ps2chip_gs_reset(hardware_reset);
 	}
 
-	// The GS reads the registers where the EE writes them (g_RealGSMem); CSR's FIELD bit picks the field
+	// The GS takes the privileged registers as the EE has written them; CSR's FIELD bit picks the field
 	void PostVsyncStart(bool registers_written)
 	{
-		GSvsync((GSCSRr & 0x2000) ? 0 : 1, registers_written);
+		ps2chip_gs_vsync(registers_written);
 	}
 
+	// A transfer out of the GS reads its memory once it has drawn everything given before
 	void InitAndReadFIFO(u8* mem, u32 qwc)
 	{
+		ps2chip_gs_wait();
 		GSInitAndReadFIFO(mem, qwc);
 	}
 
 	void SetSoftwareRendering(bool, GSInterlaceMode, bool) {}
 }
 
-void Gif_AddGSPacketMTVU(GS_Packet&, GIF_PATH) {}
-
-// A complete GIF packet goes to the GS at once (MTGS would queue it for its thread)
-void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
+// The VU1 thread's XGKICK packets take their place in the GS thread's queue when the GIF arbitrates path 1
+void Gif_AddGSPacketMTVU(GS_Packet&, GIF_PATH)
 {
-	GSgifTransfer((u8*)&gifUnit.gifPath[path].buffer[gsPack.offset], gsPack.size / 16);
+	ps2chip_gs_vu1_packet();
 }
 
-void Gif_AddBlankGSPacket(u32, GIF_PATH) {}
-void Gif_MTGS_Wait(bool) {}
+// A complete GIF packet goes to the GS thread's queue, which keeps a copy: the path's buffer is the EE's again
+void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
+{
+	ps2chip_gs_transfer((u8*)&gifUnit.gifPath[path].buffer[gsPack.offset], gsPack.size / 16);
+}
+
+// As PCSX2's MTGS: the VU1 thread signals each XGKICK it finished; the packet stays in path 1's buffer until the GS
+// has read it
+void ps2chip_gif_vu1_packet_to_gs()
+{
+	vu1Thread.semaXGkick.Wait();
+	Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
+	const GS_Packet packet = path.GetGSPacketMTVU();
+
+	if (packet.size)
+		GSgifTransfer(reinterpret_cast<u8*>(&path.buffer[packet.offset]), packet.size / 16);
+
+	path.readAmount.fetch_sub(packet.size + packet.readAmount, std::memory_order_acq_rel);
+	path.PopGSPacketMTVU();
+}
+
+void ps2chip_gif_blank_read(u32 size, u32 path)
+{
+	gifUnit.gifPath[path].readAmount.fetch_sub(size, std::memory_order_acq_rel);
+}
+
+void Gif_AddBlankGSPacket(u32 size, GIF_PATH path)
+{
+	gifUnit.gifPath[path].readAmount.fetch_add(size);
+	ps2chip_gs_blank(size, path);
+}
+
+// A path waits for the GS to read its buffer (PCSX2's MTGS::WaitGS). The VU1 thread waits only until the GS has taken
+// one more of its packets, as PCSX2's weak wait does: the GS may be waiting for the VU1 thread's next XGKICK.
+void Gif_MTGS_Wait(bool isMTVU)
+{
+	Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
+
+	if (!isMTVU)
+	{
+		ps2chip_gs_wait();
+		return;
+	}
+
+	if (const u32 pending = path.GetPendingGSPackets())
+	{
+		while (path.GetPendingGSPackets() == pending)
+			std::this_thread::yield();
+	}
+}
 
 // -----------------------------------------------------------------------------------------------------------------
 // What the EE recompiler shares with PCSX2's IOP recompiler, which is not built (ps2_emu's IOP is the IOP): its

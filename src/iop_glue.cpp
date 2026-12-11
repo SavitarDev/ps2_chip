@@ -75,9 +75,9 @@ namespace
 	std::deque<iop_access> s_iop_accesses;
 	bool s_iop_applying = false;
 
-	// The EE thread waits in ps2chip_ee_wait_until, and the IOP side carried an access out meanwhile
+	// The EE thread waits in ps2chip_ee_wait_until or is away from the EE's state (ps2chip_ee_away_begin): the
+	// IOP side carries its accesses out itself meanwhile
 	bool s_ee_waiting = false;
-	bool s_ee_woken = false;
 
 	// How many accesses are queued: the EE thread looks at it at every event test (millions of times a second)
 	// and takes the lock only when there is something to do
@@ -256,7 +256,6 @@ static void apply_iop_accesses_while_ee_waits(std::unique_lock<std::mutex>& lock
 		return;
 
 	apply_iop_accesses(lock);
-	s_ee_woken = true;
 }
 
 void ps2chip_queue_iop_write(u32 iop_addr, u32 value)
@@ -328,23 +327,34 @@ u32 ps2chip_iop_read32(u32 iop_addr)
 	return result;
 }
 
-void ps2chip_ee_wait_until(std::chrono::steady_clock::time_point until, bool until_access)
+void ps2chip_ee_away_begin()
+{
+	std::unique_lock lock(s_iop_mutex);
+
+	if (!s_iop_accesses.empty() && !s_iop_applying)
+		apply_iop_accesses(lock);
+
+	s_ee_waiting = true;
+}
+
+void ps2chip_ee_away_end()
+{
+	std::unique_lock lock(s_iop_mutex);
+
+	// The IOP side may be carrying accesses out: the EE goes on once they are done
+	s_iop_reply.wait(lock, [] { return !s_iop_applying; });
+	s_ee_waiting = false;
+}
+
+void ps2chip_ee_wait_until(std::chrono::steady_clock::time_point until)
 {
 	std::unique_lock lock(s_iop_mutex);
 	s_ee_waiting = true;
-	s_ee_woken = false;
 
 	while (std::chrono::steady_clock::now() < until)
 	{
 		if (!s_iop_accesses.empty() && !s_iop_applying)
-		{
 			apply_iop_accesses(lock);
-
-			if (until_access)
-				break;
-		}
-		else if (until_access && s_ee_woken)
-			break;
 		else
 			s_iop_request.wait_until(lock, until);
 	}

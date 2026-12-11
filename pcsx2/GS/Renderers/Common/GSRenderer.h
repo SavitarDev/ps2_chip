@@ -54,8 +54,21 @@ public:
 	bool IsIdleFrame() const;
 
 #ifdef PS2_CHIP_BUILD
-	// ps2_chip: the buffer a read circuit of the PCRTC displays, as 32-bit pixels (see GSRendererSW)
-	virtual bool ReadDisplay(int circuit, const u8*& pixels, int& width, int& height, int& pitch, int& offset_x, int& offset_y) { return false; }
+	// ps2_chip: the read of the buffer a read circuit of the PCRTC displays (see GSRendererSW). Prepared on the
+	// thread that drives the GS, at the vertical blank; carried out on any thread, into 32-bit pixels with a pitch
+	// of 4096 bytes: width by height pixels, the circuit's DBX and DBY at offset_x and offset_y in them.
+	struct ChipDisplayRead
+	{
+		u32 bp = 0, bw = 0, psm = 0;
+		GIFRegTEXA texa = {};
+		int count = 0;
+		GSVector4i rects[4];
+		int dst[4] = {};
+		int width = 0, height = 0, offset_x = 0, offset_y = 0;
+	};
+
+	virtual bool PrepareDisplayRead(int circuit, ChipDisplayRead& read) { return false; }
+	virtual void ExecuteDisplayRead(const ChipDisplayRead& read, u8* output) {}
 #endif
 
 	bool SaveSnapshotToMemory(u32 window_width, u32 window_height, bool apply_aspect, bool crop_borders,

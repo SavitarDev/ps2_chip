@@ -99,7 +99,9 @@ void GSRendererSW::VSync(u32 field, bool registers_written, bool idle_frame)
 
 GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 {
+#ifndef PS2_CHIP_BUILD
 	Sync(1);
+#endif
 
 	int index = i >= 0 ? i : 1;
 	GSPCRTCRegs::PCRTCDisplay& curFramebuffer = PCRTCDisplays.PCRTCDisplays[index];
@@ -138,10 +140,10 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 #ifdef PS2_CHIP_BUILD
 		// m_output begins at the block the read begins in: what was read, and where in it the circuit's DBX and
 		// DBY are (the offset RemoveFramebufferOffset leaves in the rectangle)
-		m_chip_output_w = w + off_x_end - off_x;
-		m_chip_output_h = h + off_y_end - off_y;
-		m_chip_output_offset_x = curFramebuffer.framebufferRect.x;
-		m_chip_output_offset_y = curFramebuffer.framebufferRect.y;
+		m_chip_read.width = w + off_x_end - off_x;
+		m_chip_read.height = h + off_y_end - off_y;
+		m_chip_read.offset_x = curFramebuffer.framebufferRect.x;
+		m_chip_read.offset_y = curFramebuffer.framebufferRect.y;
 #endif
 		// Need to read it in 2 parts, since you can't do a split rect.
 		if (r.bottom >= 2048)
@@ -166,8 +168,52 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 		texa.TA0 = (curFramebuffer.PSM == PSMCT24 || curFramebuffer.PSM == PSGPU24) ? 0x80 : 0;
 		texa.TA1 = 0x80;
 
+#ifdef PS2_CHIP_BUILD
+		// ps2_chip: the PCRTC reads the buffer as the GS has drawn it so far, while the EE goes on. Queued drawing is
+		// waited for only when it writes a page the circuit reads (as InvalidateLocalMem does for a transfer out of
+		// the GS): a game drawing its next frame in another buffer does not hold the EE thread up until the
+		// rasterizer has caught up with it.
+		if (!m_rl->IsSynced())
+		{
+			const GSOffset off = m_mem.GetOffset(curFramebuffer.Block(), curFramebuffer.FBW, curFramebuffer.PSM);
+			bool drawn_to = false;
+			const auto check = [&](const GSVector4i& rect)
+			{
+				off.pageLooperForRect(rect.ralign<Align_Outside>(psm.bs)).loopPagesWithBreak([&](u32 page)
+				{
+					drawn_to = m_fzb_pages[page] != 0;
+					return !drawn_to;
+				});
+			};
+			check(r);
+			if (w_wrap && !drawn_to)
+				check(rw);
+			if (h_wrap && !drawn_to)
+				check(rh);
+			if (h_wrap && w_wrap && !drawn_to)
+				check(GSVector4i(rw.left, rh.top, rw.right, rh.bottom));
+			if (drawn_to)
+				Sync(1);
+		}
+#endif
+#ifdef PS2_CHIP_BUILD
+		// ps2_chip: the rectangles are read later, by ExecuteDisplayRead, into a buffer of the same layout as m_output
+		m_chip_read.bp = curFramebuffer.Block();
+		m_chip_read.bw = curFramebuffer.FBW;
+		m_chip_read.psm = curFramebuffer.PSM;
+		m_chip_read.texa = texa;
+		m_chip_read.count = 0;
+		const auto rtx = [this](const GSVector4i& rect, int dst)
+		{
+			m_chip_read.rects[m_chip_read.count] = rect;
+			m_chip_read.dst[m_chip_read.count++] = dst;
+		};
+#define PS2_CHIP_READ(rect, dst) rtx(rect, dst)
+#else
+#define PS2_CHIP_READ(rect, dst) psm.rtx(m_mem, m_mem.GetOffset(curFramebuffer.Block(), curFramebuffer.FBW, curFramebuffer.PSM), rect, &m_output[dst], pitch, texa)
+#endif
 		// Top left rect
-		psm.rtx(m_mem, m_mem.GetOffset(curFramebuffer.Block(), curFramebuffer.FBW, curFramebuffer.PSM), r.ralign<Align_Outside>(psm.bs), m_output, pitch, texa);
+		PS2_CHIP_READ(r.ralign<Align_Outside>(psm.bs), 0);
 
 		int top = (h_wrap) ? ((r.bottom - r.top) * pitch) : 0;
 		int left = (w_wrap) ? (r.right - r.left) * (GSLocalMemory::m_psm[curFramebuffer.PSM].bpp / 8) : 0;
@@ -176,22 +222,23 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 
 		// Top right rect
 		if (w_wrap)
-			psm.rtx(m_mem, m_mem.GetOffset(curFramebuffer.Block(), curFramebuffer.FBW, curFramebuffer.PSM), rw.ralign<Align_Outside>(psm.bs), &m_output[left], pitch, texa);
+			PS2_CHIP_READ(rw.ralign<Align_Outside>(psm.bs), left);
 
 		// Bottom left rect
 		if (h_wrap)
-			psm.rtx(m_mem, m_mem.GetOffset(curFramebuffer.Block(), curFramebuffer.FBW, curFramebuffer.PSM), rh.ralign<Align_Outside>(psm.bs), &m_output[top], pitch, texa);
+			PS2_CHIP_READ(rh.ralign<Align_Outside>(psm.bs), top);
 
 		// Bottom right rect
 		if (h_wrap && w_wrap)
 		{
 			// Needs also rw with the start/end height of rh, fills in the bottom right rect which will be missing if both overflow.
 			const GSVector4i rwh(rw.left, rh.top, rw.right, rh.bottom);
-			psm.rtx(m_mem, m_mem.GetOffset(curFramebuffer.Block(), curFramebuffer.FBW, curFramebuffer.PSM), rwh.ralign<Align_Outside>(psm.bs), &m_output[top + left], pitch, texa);
+			PS2_CHIP_READ(rwh.ralign<Align_Outside>(psm.bs), top + left);
 		}
+#undef PS2_CHIP_READ
 
 #ifdef PS2_CHIP_BUILD
-		m_chip_output_valid = true;
+		m_chip_read_valid = true;
 		return nullptr;
 #endif
 		m_texture[index]->Update(out_r, m_output, pitch);
@@ -207,25 +254,31 @@ GSTexture* GSRendererSW::GetOutput(int i, float& scale, int& y_offset)
 }
 
 #ifdef PS2_CHIP_BUILD
-// ps2_chip: the buffer a read circuit of the PCRTC displays, as 32-bit pixels
-bool GSRendererSW::ReadDisplay(int circuit, const u8*& pixels, int& width, int& height, int& pitch, int& offset_x, int& offset_y)
+// ps2_chip: what a read circuit of the PCRTC displays, as GetOutput finds it now
+bool GSRendererSW::PrepareDisplayRead(int circuit, ChipDisplayRead& read)
 {
 	float scale;
 	int y_offset;
 
-	m_chip_output_valid = false;
+	m_chip_read_valid = false;
 	GetOutput(circuit, scale, y_offset);
 
-	if (!m_chip_output_valid)
+	if (!m_chip_read_valid)
 		return false;
 
-	pixels = m_output;
-	width = m_chip_output_w;
-	height = m_chip_output_h;
-	pitch = 1024 * 4;
-	offset_x = m_chip_output_offset_x;
-	offset_y = m_chip_output_offset_y;
+	read = m_chip_read;
 	return true;
+}
+
+// ps2_chip: the buffer's pixels as 32-bit pixels, a pitch of 4096 bytes (as m_output). Any thread may carry the read
+// out while the EE thread goes on; the GS's memory is read as it is then.
+void GSRendererSW::ExecuteDisplayRead(const ChipDisplayRead& read, u8* output)
+{
+	const GSLocalMemory::psm_t& psm = GSLocalMemory::m_psm[read.psm];
+	const GSOffset off = m_mem.GetOffset(read.bp, read.bw, read.psm);
+
+	for (int i = 0; i < read.count; i++)
+		psm.rtx(m_mem, off, read.rects[i], output + read.dst[i], 1024 * 4, read.texa);
 }
 #endif
 
