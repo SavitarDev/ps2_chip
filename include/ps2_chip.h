@@ -47,11 +47,10 @@ typedef struct ps2_chip_host
 	   video clock (VCK) of each line of the field, the two read circuits merged, 32-bit RGBA. The values cover
 	   `width` clocks from clock x0 of a line (counted as DISPLAY's DX counts them) and `lines` lines from line
 	   y0 of the field (counted as DY counts them, halved on an interlaced signal); the rest of the field is the
-	   background, 0x00BBGGRR. field is the field the vertical blank ends (0 the even lines, 1 the odd ones, as
-	   PCSX2's GSvsync gives it, alternating on every interlaced signal, 1080i too, where PCSX2 holds CSR.FIELD
-	   at 0); on a signal that is not interlaced both fields have the same lines. standard is
-	   the signal's, one of PS2_CHIP_VIDEO_* (from SMODE1's CMOD and LC, as PCSX2's GetVideoMode tells them), and
-	   interlaced is SMODE2.INT. */
+	   background, 0x00BBGGRR. field is the field the vertical blank ends (0 the even lines, 1 the odd ones),
+	   alternating on every interlaced signal; on a signal that is not interlaced both fields have the same
+	   lines. standard is the signal's, one of PS2_CHIP_VIDEO_* (from SMODE1's CMOD and LC), and interlaced is
+	   SMODE2.INT. */
 	void (*field)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t lines, uint32_t pitch, uint32_t x0,
 		uint32_t y0, uint32_t background, uint32_t field, uint32_t standard, uint32_t interlaced);
 
