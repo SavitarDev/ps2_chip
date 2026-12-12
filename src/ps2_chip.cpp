@@ -264,6 +264,10 @@ extern "C"
 		chip->frames = 0;
 		chip->paced = false;
 
+		// PCSX2's VMManager::Reset clears the page tracking before the caches. The table outlives a destroyed chip: a chip
+		// created after it in the same process (the next PS2 partition) would take the first one's protected pages for
+		// its own and run stale blocks of the boot ROM's kernel code.
+		mmap_ResetBlockTracking();
 		SysMemory::Reset();
 		cpuReset();
 		hwReset();
