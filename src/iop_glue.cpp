@@ -78,6 +78,8 @@ namespace
 	// The EE thread waits in ps2chip_ee_wait_until or is away from the EE's state (ps2chip_ee_away_begin): the
 	// IOP side carries its accesses out itself meanwhile
 	bool s_ee_waiting = false;
+	// The IOP side carried an access out while the EE thread waited: the EE goes on to answer it
+	bool s_ee_woken = false;
 
 	// How many accesses are queued: the EE thread looks at it at every event test (millions of times a second)
 	// and takes the lock only when there is something to do
@@ -256,6 +258,7 @@ static void apply_iop_accesses_while_ee_waits(std::unique_lock<std::mutex>& lock
 		return;
 
 	apply_iop_accesses(lock);
+	s_ee_woken = true;
 }
 
 void ps2chip_queue_iop_write(u32 iop_addr, u32 value)
@@ -350,11 +353,17 @@ void ps2chip_ee_wait_until(std::chrono::steady_clock::time_point until)
 {
 	std::unique_lock lock(s_iop_mutex);
 	s_ee_waiting = true;
+	s_ee_woken = false;
 
 	while (std::chrono::steady_clock::now() < until)
 	{
 		if (!s_iop_accesses.empty() && !s_iop_applying)
+		{
 			apply_iop_accesses(lock);
+			break;
+		}
+		else if (s_ee_woken)
+			break;
 		else
 			s_iop_request.wait_until(lock, until);
 	}

@@ -89,11 +89,9 @@ void ps2chip_ee_pace()
 	// The EE runs no faster than the console: its cycles at 294.912 MHz against the host's clock. It is held at
 	// every event test, not only from one vertical blank to the next: the IOP side (ps2_emu) runs in real time,
 	// and an EE that ran a frame's cycles at once and then slept would answer it a frame later. Ahead of the host
-	// by more than a short slice, the EE thread waits until the host catches up, carrying out the IOP side's register
-	// accesses meanwhile. An access does not end the wait: the EE then went on ahead of the host at every access,
-	// and while the IOP side was busy its cycles ran several times faster than the host's clock. Grand Theft Auto:
-	// San Andreas times a streaming step with the EE's timer 2 and generates traffic only when it takes less than
-	// 4 ms; it took 2 to 3 ms of the host's time and 12 to 19 ms of the EE's.
+	// by more than a short slice, the EE thread waits until the host catches up or until the IOP side accesses a
+	// register, which the EE then answers at once, as the console's would. Without the answer Persona 3 FES's EE and
+	// IOP waited for each other about 17 s after the game started, on a black screen.
 	constexpr auto slice = std::chrono::microseconds(250);
 	const auto now = std::chrono::steady_clock::now();
 
